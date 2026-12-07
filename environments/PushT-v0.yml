@@ -13,7 +13,10 @@ policy:
   action_horizon: 8
   num_expert: 200
   seed: 42
-  eval_episodes: 10
+  eval_episodes: 0
+  down_dims: [64, 128, 256]
+  diffusion_step_embed_dim: 128
+  preload_windows: true
   num_workers: 0
   pin_memory: false
 
@@ -40,8 +43,10 @@ q_net:
     use_huber: false
     huber_delta: 1.0
     clip_grad_norm: 1.0
-    q_l2_reg: 1.0e-4
-    dp_t_eval: 0
+    q_l2_reg: 0.0
+    dp_t_eval: null
+    match_noisy_action: true
+    rank_radius_fraction: 0.1
 
     rank_weight: 1.0
     rank_margin: 1.0
@@ -69,7 +74,8 @@ b_net:
     num_next_action_samples: 16
     backup_type: max
     lse_beta: 1.0
-    use_huber: true
+    use_huber: false
+    offset_l2_reg: 0.0001
     huber_delta: 1.0
     clip_grad_norm: 1.0
 
@@ -91,18 +97,13 @@ v_net:
     layernorm: false
     use_goal_delta: true
   loss:
-    type: gumbel
-    beta: 2.0
-    expectile: 0.8
-    max_clip: 10.0
-    sample_random_times: 4
-    noise: true
-    noise_std: 0.1
-    noise_clip: 0.5
+    type: gumbel_stable
+    beta: 1.0
+    clip_grad_norm: 1.0
+    sample_random_times: 0
+    noise: false
     action_low: 0
     action_high: 512
-    log_loss: true
-    clip_max: 7.0
 
 r_net:
   include_action: true
@@ -126,14 +127,15 @@ r_net:
     target_clip: 1.0e6
     huber_delta: 1.0
     clip_grad_norm: 1.0
-    use_huber: true
+    use_huber: false
     standardize_target: true
 
 irl:
+  normalize_actions: true
   seed: 42
   gamma: 0.99
-  batch_size: 256
   ema_tau: 0.005
+  batch_size: 256
   enable_b_training_for_flow_matching: true
 
   qhat_passes: 40
@@ -144,21 +146,17 @@ irl:
   dp_norm_mode: gaussian
   dp_norm_max_samples: 200000
 
-online:
+# New, explicit reference protocol. Use --reference expert_only for the
+# data sources used in the original release (other fixes remain enabled).
+reference:
   enabled: true
-  algorithm: "ppo"
-  num_trajectories: null
-  deterministic: false
-  policy: auto
-  device: auto
+  algorithm: uniform
+  num_trajectories: 200
   seed_offset: 100000
+
+evaluate_sac: false
 
 paths:
   pretrained_dir: "pretrained_policy"
   expert_dir: "expert_data"
   results_dir: "results"
-
-
-
-
-

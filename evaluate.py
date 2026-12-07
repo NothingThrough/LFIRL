@@ -1,45 +1,43 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
 import argparse
+import json
 import random
 import re
 import sys
+import warnings
 from collections import OrderedDict
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
-import gymnasium as gym
 import numpy as np
 import torch
 import torch.nn as nn
 import yaml
-import gym_pusht
 
 # Project imports
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = Path(__file__).parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from utils.expert_identity import expert_digest, load_expert_arrays
+from utils.logger import Logger
+from utils.utils import make_env
 from models.r_network import RewardNetwork
 from models.q_network import ObsEncoder
-
-try:
-    from utils.utils import make_env as project_make_env
-except Exception:
-    project_make_env = None
 
 
 # Constants
 
-FLAT_KEY_SEP = "__"
-TIMESTAMP_DIR_RE = re.compile(r"^\d{8}_\d{6}$")
+TIMESTAMP_DIR_RE = re.compile(r"^\d{8}_\d{6}(?:_\d{6})?$")
 
-# For AdroitHandPen / Pen-like environments, generated trajectories are only accepted
-# when their true environment cumulative reward is no higher than this threshold.
-PEN_GENERATED_MAX_CUMULATIVE_REWARD = -500.0
+# Default replay cache and noise standard deviation as a fraction of the action half-range.
+REPLAY_DEFAULTS = {
+    "AdroitHandPen-v1": ("pen_eval52.npz", 0.25),
+    "gym_pusht/PushT-v0": ("push_eval52.npz", 0.125),
+}
 
 
 # Path / env helpers
@@ -103,205 +101,24 @@ def _recover_env_id_from_env_tag(env_tag: str) -> Optional[str]:
     return None
 
 
-def _candidate_env_ids_from_tag(env_tag: str, env_id_override: Optional[str] = None) -> List[str]:
-    candidates: List[str] = []
-
-    if env_id_override:
-        candidates.append(env_id_override)
-
-    recovered = _recover_env_id_from_env_tag(env_tag)
-    if recovered is not None:
-        candidates.append(recovered)
-
-    candidates.append(env_tag)
-
-    seen = set()
-    out: List[str] = []
-    for x in candidates:
-        if x not in seen:
-            out.append(x)
-            seen.add(x)
-    return out
-
-
-def _make_env_from_candidates(env_candidates: Sequence[str]) -> Tuple[gym.Env, str]:
-    last_error: Optional[Exception] = None
-
-    for env_id in env_candidates:
-        try:
-            if project_make_env is not None:
-                env = project_make_env(env_id)
-            else:
-                env = gym.make(env_id)
-            return env, env_id
-        except Exception as e:
-            last_error = e
-
-    raise RuntimeError(
-        "Failed to create environment from all candidates:\n"
-        f"  candidates={list(env_candidates)}\n"
-        f"  last_error={repr(last_error)}"
-    )
-
-
-def _get_env_id(env: gym.Env) -> str:
-    """Best-effort extraction of a Gymnasium environment id."""
-    spec = getattr(env, "spec", None)
-    env_id = getattr(spec, "id", None)
-    if env_id:
-        return str(env_id)
-
-    unwrapped = getattr(env, "unwrapped", None)
-    spec = getattr(unwrapped, "spec", None)
-    env_id = getattr(spec, "id", None)
-    if env_id:
-        return str(env_id)
-
-    return env.__class__.__name__
-
-
-def _is_pen_env(env: gym.Env) -> bool:
-    """Return True for AdroitHandPen / Pen-like environment ids."""
-    env_id = _get_env_id(env).lower()
-    return "pen" in env_id
-
-
-def _find_expert_npz(env_tag: str, env_id_override: Optional[str] = None) -> Path:
-    """
-    Find expert_data/{tag}_trajectories.npz.
-
-    Important for PushT-like cases:
-      reward folder tag may be:  gym_pusht_PushT-v0
-      real env id is:            gym_pusht/PushT-v0
-      safe file name should be:  gym_pusht__PushT-v0_trajectories.npz
-    """
-    expert_dir = PROJECT_ROOT / "expert_data"
-
-    candidate_tags: List[str] = []
-
-    if env_id_override:
-        candidate_tags.append(_safe_id_for_filename(env_id_override))
-
-    candidate_tags.append(env_tag)
-
-    safe_tag = _safe_id_for_filename(env_tag)
-    if safe_tag not in candidate_tags:
-        candidate_tags.append(safe_tag)
-
-    recovered_env_id = _recover_env_id_from_env_tag(env_tag)
-    if recovered_env_id is not None:
-        recovered_safe_tag = _safe_id_for_filename(recovered_env_id)
-        if recovered_safe_tag not in candidate_tags:
-            candidate_tags.append(recovered_safe_tag)
-
-    for tag in candidate_tags:
-        p = expert_dir / f"{tag}_trajectories.npz"
-        if p.exists():
-            return p
-
-    raise FileNotFoundError(
-        "Could not find the expert trajectory file. Tried:\n"
-        + "\n".join(str(expert_dir / f"{tag}_trajectories.npz") for tag in candidate_tags)
-    )
+def _find_expert_npz(reward_path, env_id, cfg):
+    """Resolve the dataset from the run layout and the saved training configuration."""
+    paths = cfg.get("paths", {})
+    expert_dir = Path(paths.get("expert_dir", "expert_data"))
+    results_dir = Path(paths.get("results_dir", "results"))
+    # A copied experiment can have its own expert_data/ alongside results/.
+    roots = [folder.parent for folder in reward_path.parents if folder.name == results_dir.name]
+    roots.extend([Path.cwd(), PROJECT_ROOT])
+    tags = (_safe_id_for_filename(env_id), env_id.replace("/", "_"))
+    candidates = dict.fromkeys(root / expert_dir / f"{tag}_trajectories.npz"
+                               for root in roots for tag in tags)
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError("Missing expert archive. Tried:\n" + "\n".join(map(str, candidates)))
 
 
 # Observation helpers
-
-def _flatten_nested_dict_leaves(
-    d: Mapping[str, Any],
-    prefix: str = "",
-    sep: str = FLAT_KEY_SEP,
-) -> Dict[str, np.ndarray]:
-    out: Dict[str, np.ndarray] = {}
-    for k, v in d.items():
-        kk = f"{prefix}{sep}{k}" if prefix else str(k)
-        if isinstance(v, dict):
-            out.update(_flatten_nested_dict_leaves(v, prefix=kk, sep=sep))
-        else:
-            out[kk] = np.asarray(v)
-    return out
-
-
-def _flatten_obs_to_vec(
-    obs_like: Any,
-    key_order: Optional[Tuple[str, ...]] = None,
-    sep: str = FLAT_KEY_SEP,
-) -> Tuple[np.ndarray, Optional[Dict[str, np.ndarray]], Optional[Tuple[str, ...]]]:
-    if isinstance(obs_like, dict):
-        leaf = _flatten_nested_dict_leaves(obs_like, sep=sep)
-
-        if key_order is None:
-            key_order = tuple(sorted(leaf.keys()))
-        else:
-            if set(leaf.keys()) != set(key_order):
-                raise RuntimeError(
-                    f"Observation dict leaf keys changed. "
-                    f"expected={list(key_order)} got={sorted(leaf.keys())}"
-                )
-
-        leaf_1d: Dict[str, np.ndarray] = {}
-        parts: List[np.ndarray] = []
-        for k in key_order:
-            v = np.asarray(leaf[k], dtype=np.float32).reshape(-1)
-            leaf_1d[k] = v
-            parts.append(v)
-
-        vec = np.concatenate(parts, axis=0).astype(np.float32)
-        return vec, leaf_1d, key_order
-
-    arr = np.asarray(obs_like, dtype=np.float32).reshape(-1)
-    return arr, None, None
-
-
-def _prepare_single_obs_for_mode(
-    obs_raw: Any,
-    input_mode: str,
-    obs_keys: Optional[Tuple[str, ...]] = None,
-) -> Union[np.ndarray, Dict[str, np.ndarray]]:
-    if input_mode == "flat":
-        vec, _leaf, _ = _flatten_obs_to_vec(obs_raw, key_order=obs_keys, sep=FLAT_KEY_SEP)
-        return vec.astype(np.float32)
-
-    if input_mode == "dict":
-        if not isinstance(obs_raw, dict):
-            raise RuntimeError("The reward model expects dict observations, but env returned a non-dict obs.")
-        leaf = _flatten_nested_dict_leaves(obs_raw, sep=FLAT_KEY_SEP)
-        keys = tuple(sorted(leaf.keys())) if obs_keys is None else obs_keys
-        if obs_keys is not None and set(leaf.keys()) != set(obs_keys):
-            raise RuntimeError(
-                f"Dict obs keys mismatch. expected={list(obs_keys)} got={sorted(leaf.keys())}"
-            )
-        return {k: np.asarray(leaf[k], dtype=np.float32).reshape(-1) for k in keys}
-
-    raise ValueError(f"Unknown input_mode: {input_mode}")
-
-
-def _stack_obs_list(
-    obs_list: List[Union[np.ndarray, Dict[str, np.ndarray]]],
-    input_mode: str,
-    obs_keys: Optional[Tuple[str, ...]] = None,
-) -> Union[np.ndarray, Dict[str, np.ndarray]]:
-    if len(obs_list) == 0:
-        raise RuntimeError("Cannot stack an empty obs list.")
-
-    if input_mode == "flat":
-        return np.stack([np.asarray(x, dtype=np.float32) for x in obs_list], axis=0).astype(np.float32)
-
-    if input_mode == "dict":
-        first = obs_list[0]
-        assert isinstance(first, dict)
-
-        keys = obs_keys if obs_keys is not None else tuple(first.keys())
-        out: Dict[str, np.ndarray] = {}
-        for k in keys:
-            out[k] = np.stack(
-                [np.asarray(x[k], dtype=np.float32) for x in obs_list],  # type: ignore[index]
-                axis=0,
-            ).astype(np.float32)
-        return out
-
-    raise ValueError(f"Unknown input_mode: {input_mode}")
-
 
 def _slice_obs_seq(
     obs_seq: Union[np.ndarray, Dict[str, np.ndarray]],
@@ -390,59 +207,24 @@ def _compute_episode_ranges(dones: np.ndarray) -> List[Tuple[int, int]]:
 
 
 def _load_expert_buffer(npz_path: Union[str, Path]) -> Dict[str, Any]:
-    data = np.load(npz_path, allow_pickle=True)
-
-    states = np.asarray(data["states"], dtype=np.float32)
-    actions = np.asarray(data["actions"], dtype=np.float32)
-    dones = np.asarray(data["dones"], dtype=np.bool_)
-
-    obs_keys: Optional[Tuple[str, ...]] = None
-    states_dict: Optional[Dict[str, np.ndarray]] = None
-
-    if "obs_keys" in data.files:
-        keys = tuple(data["obs_keys"].tolist())
-        tmp_dict: Dict[str, np.ndarray] = {}
-        ok = True
-        for k in keys:
-            name = f"states__{k}"
-            if name not in data.files:
-                ok = False
-                break
-            tmp_dict[k] = np.asarray(data[name], dtype=np.float32)
-
-        if ok and len(tmp_dict) > 0:
-            obs_keys = keys
-            states_dict = tmp_dict
-
-    episodes = _compute_episode_ranges(dones)
-
-    return {
-        "states": states,
-        "actions": actions,
-        "dones": dones,
-        "obs_keys": obs_keys,
-        "states_dict": states_dict,
-        "episodes": episodes,
-    }
+    data = load_expert_arrays(npz_path)
+    data["episodes"] = _compute_episode_ranges(data["dones"])
+    return data
 
 
 def _sample_episode_ids(num_episodes: int, num_to_sample: int, rng: np.random.Generator) -> np.ndarray:
-    if num_episodes <= 0:
-        raise RuntimeError("No expert episodes available.")
-    replace = num_episodes < num_to_sample
-    return rng.choice(num_episodes, size=num_to_sample, replace=replace)
+    if num_to_sample > num_episodes:
+        raise ValueError(
+            f"Paired evaluation needs {num_to_sample} distinct expert trajectories, "
+            f"but the archive has {num_episodes}. Reduce --num_traj or use a larger archive."
+        )
+    return rng.choice(num_episodes, size=num_to_sample, replace=False)
 
 
 # Config helpers
 
-def _find_reward_cfg_file(reward_path: Union[str, Path], explicit_cfg_path: Optional[str] = None) -> Optional[Path]:
-    if explicit_cfg_path is not None:
-        p = Path(explicit_cfg_path).resolve()
-        if p.exists():
-            return p
-        raise FileNotFoundError(f"Explicit cfg file not found: {p}")
-
-    run_dir = Path(reward_path).resolve().parent
+def _find_reward_cfg_file(reward_path: Union[str, Path]) -> Optional[Path]:
+    run_dir = Path(reward_path).parent
     candidates = [
         run_dir / ".hydra" / "config.yaml",
         run_dir / ".hydra" / "config.yml",
@@ -486,7 +268,7 @@ def _find_reward_cfg_node(d: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _load_cfg_hints(cfg_path: Optional[Path]) -> Dict[str, Any]:
+def _load_cfg_hints(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
     """
     Load optional non-shape hints from YAML.
     Shapes are still inferred from the checkpoint.
@@ -501,10 +283,6 @@ def _load_cfg_hints(cfg_path: Optional[Path]) -> Dict[str, Any]:
         "encoder_use_goal_delta": None,
     }
 
-    if cfg_path is None:
-        return hints
-
-    raw_cfg = _load_yaml_dict(cfg_path)
     cfg_node = _find_reward_cfg_node(raw_cfg)
     if cfg_node is None:
         return hints
@@ -998,21 +776,9 @@ def _try_build_reward_from_state_dict(
     )
 
 
-def _load_reward_model(
-    reward_path: Union[str, Path],
-    device: torch.device,
-    expert_buf: Dict[str, Any],
-    cfg_path: Optional[str] = None,
-) -> Tuple[nn.Module, Dict[str, Any]]:
-    """
-    Load reward model from:
-      - full nn.Module checkpoint, or
-      - state_dict checkpoint
-    """
-    cfg_file = _find_reward_cfg_file(reward_path, explicit_cfg_path=cfg_path)
-    cfg_hints = _load_cfg_hints(cfg_file)
-
-    obj = _load_torch_object(reward_path, device=device)
+def _load_reward_model(obj, device, expert_buf, cfg):
+    """Restore the reward network from a module or a state dictionary."""
+    cfg_hints = _load_cfg_hints(cfg)
 
     if isinstance(obj, nn.Module):
         model = obj.to(device)
@@ -1045,6 +811,55 @@ def _load_reward_model(
 
 # Scoring
 
+def _restore_preprocessing(model, reward_path, expert_buf, input_mode, device, cfg, embedded):
+    """Restore the training transforms once. Never estimate them from test data."""
+    folder = Path(reward_path).parent
+    obs_path = folder / "obs_normalizer.pt"
+    act_path = folder / "action_normalizer.pt"
+    meta_path = folder / "training.json"
+    if embedded:
+        stats = embedded["obs"]
+        action = embedded["action"]
+        use_actions = embedded["training"]["normalize_actions"]
+        source = "r_net.pt"
+    else:
+        meta = json.loads(meta_path.read_text(encoding="utf8")) if meta_path.is_file() else {}
+        use_actions = meta.get("normalize_actions", cfg.get("irl", {}).get("normalize_actions", act_path.is_file()))
+        stats = torch.load(obs_path, map_location=device, weights_only=True) if obs_path.is_file() else None
+        action = torch.load(act_path, map_location=device, weights_only=True) if use_actions and act_path.is_file() else None
+        source = obs_path.name
+
+    def check_pair(mean, std, dim, label):
+        if (mean.shape != std.shape or mean.numel() != dim or not torch.isfinite(mean).all()
+                or not torch.isfinite(std).all() or not (std > 0).all()):
+            raise ValueError(f"Invalid {label} statistics, expected {dim} finite values and positive scales")
+
+    if stats is not None:
+        if input_mode == "flat":
+            check_pair(stats["mean"], stats["std"], expert_buf["states"].shape[-1], "observation")
+        else:
+            for key, values in expert_buf["states_dict"].items():
+                check_pair(stats["mean_dict"][key], stats["std_dict"][key], values.shape[-1], key)
+        model.set_obs_normalizer(**stats)
+    elif getattr(model, "_flat_mean", None) is not None or getattr(model, "_mean_dict", None):
+        source = "embedded in model"
+    elif not embedded and not meta_path.is_file() and not use_actions:
+        # The original release saved only the weights and scored raw inputs.
+        warnings.warn("Legacy checkpoint has no observation statistics. Using raw observations "
+                      "as in the original evaluator.", RuntimeWarning)
+        source = "raw observations (legacy checkpoint)"
+    else:
+        raise FileNotFoundError(f"Missing training statistics. Keep {obs_path.name} next to r_net.pt.")
+
+    if not use_actions:
+        return source, None
+    if action is None:
+        raise FileNotFoundError("Missing action normalization statistics for this reward network.")
+    center, scale = action["center"], action["scale"]
+    check_pair(center, scale, expert_buf["actions"].shape[-1], "action")
+    return source, (center.reshape(-1), scale.reshape(-1))
+
+
 def _score_trajectory(
     model: nn.Module,
     raw_obs_seq: Union[np.ndarray, Dict[str, np.ndarray]],
@@ -1053,6 +868,7 @@ def _score_trajectory(
     input_mode: str,
     obs_horizon: int,
     batch_size: int = 4096,
+    action_stats: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> float:
     """
     Sum learned rewards over one trajectory.
@@ -1075,265 +891,134 @@ def _score_trajectory(
 
             if include_action:
                 act_t = torch.as_tensor(act_seq[lo:hi], dtype=torch.float32, device=device)
+                if action_stats is not None:
+                    center, scale = action_stats
+                    act_t = (act_t - center) / scale
             else:
                 act_t = None
 
             r = model(obs_t, act_t)
             total += float(r.sum().item())
 
+    if not np.isfinite(total):
+        raise ValueError("Non-finite trajectory reward")
     return total
 
 
-# Bad trajectory generation
+# Paired action perturbations for Push-T and Pen
 
-def _sample_bad_action(
-    action_space: gym.Space,
-    rng: np.random.Generator,
-    bad_policy: str = "random",
-) -> Tuple[Any, np.ndarray]:
-    """
-    Returns:
-      - action_env: sent to env.step(...)
-      - action_model: flattened float32 action for the reward model
-    """
-    if isinstance(action_space, gym.spaces.Discrete):
-        if bad_policy == "zero":
-            a_int = 0
-        else:
-            a_int = int(rng.integers(action_space.n))
-
-        one_hot = np.zeros(action_space.n, dtype=np.float32)
-        one_hot[a_int] = 1.0
-        return a_int, one_hot
-
-    if isinstance(action_space, gym.spaces.Box):
-        if bad_policy == "zero":
-            a_env = np.zeros(action_space.shape, dtype=action_space.dtype)
-            a_env = np.clip(a_env, action_space.low, action_space.high)
-        else:
-            low = np.asarray(action_space.low)
-            high = np.asarray(action_space.high)
-            if np.all(np.isfinite(low)) and np.all(np.isfinite(high)):
-                a_env = rng.uniform(low=low, high=high).astype(action_space.dtype)
-            else:
-                a_env = np.asarray(action_space.sample(), dtype=action_space.dtype)
-
-        a_model = np.asarray(a_env, dtype=np.float32).reshape(-1)
-        return a_env, a_model
-
-    a_env = action_space.sample()
-    a_model = np.asarray(a_env, dtype=np.float32).reshape(-1)
-    return a_env, a_model
+def _reset_expert(env, episode_id, h5, states, actions):
+    i = int(episode_id)
+    if h5 is None:
+        # The original Push-T collection used RandomState(i). Its recorded block
+        # position already includes Pymunk's center-of-gravity rotation offset.
+        # Recreate the *pre-rotation* double-precision pose, then check frame 0.
+        rng = np.random.RandomState(i)
+        pose = np.r_[rng.randint(50, 450, 2), rng.randint(100, 400, 2),
+                     rng.randn() * 2 * np.pi - np.pi]
+        obs, _ = env.reset(seed=i, options={"reset_to_state": pose})
+    else:
+        group = h5[f"episode_{i}"]
+        if not np.array_equal(group["actions"][:].astype(np.float32), actions):
+            raise ValueError(f"Pen HDF5 action order mismatch at episode {i}")
+        state = {key: np.asarray(group.attrs["options/initial_state_dict/" + key], np.float64)
+                 for key in ("qpos", "qvel", "desired_orien")}
+        obs, _ = env.reset(seed=int(group.attrs["seed"]), options={"initial_state_dict": state})
+    if not np.allclose(obs, states[0], atol=5e-5, rtol=0):
+        raise ValueError(f"Cannot reproduce initial state of episode {i}. Check data order and environment.")
+    return obs
 
 
-def _rollout_full_bad_episode(
-    env: gym.Env,
-    rng: np.random.Generator,
-    bad_policy: str,
-    input_mode: str,
-    obs_keys: Optional[Tuple[str, ...]],
-) -> Tuple[Union[np.ndarray, Dict[str, np.ndarray]], np.ndarray, np.ndarray, int, float]:
-    """
-    Roll out ONE complete poor trajectory until env termination/truncation.
-
-    Returns:
-      - raw_obs_seq: prepared observations for reward-model scoring
-      - act_seq: flattened actions for reward-model scoring
-      - env_reward_seq: true environment rewards at every step
-      - length: number of generated steps
-      - env_return: cumulative true environment reward over the full rollout
-    """
-    seed_val = int(rng.integers(0, 2**31 - 1))
-    obs_raw, _ = env.reset(seed=seed_val)
-
-    obs_steps: List[Union[np.ndarray, Dict[str, np.ndarray]]] = []
-    act_steps: List[np.ndarray] = []
-    env_reward_steps: List[float] = []
-
-    done = False
-    while not done:
-        obs_prepared = _prepare_single_obs_for_mode(obs_raw, input_mode=input_mode, obs_keys=obs_keys)
-        action_env, action_model = _sample_bad_action(env.action_space, rng=rng, bad_policy=bad_policy)
-
-        obs_steps.append(obs_prepared)
-        act_steps.append(np.asarray(action_model, dtype=np.float32).reshape(-1))
-
-        obs_next, reward_env, terminated, truncated, _info = env.step(action_env)
-        env_reward_steps.append(float(reward_env))
-        obs_raw = obs_next
-        done = bool(terminated or truncated)
-
-    raw_obs_seq = _stack_obs_list(obs_steps, input_mode=input_mode, obs_keys=obs_keys)
-    act_seq = np.stack(act_steps, axis=0).astype(np.float32)
-    env_reward_seq = np.asarray(env_reward_steps, dtype=np.float32)
-    env_return = float(env_reward_seq.sum())
-
-    return raw_obs_seq, act_seq, env_reward_seq, int(act_seq.shape[0]), env_return
+def _replay_expert(env, h5, i, states, actions, fraction, seed):
+    obs = _reset_expert(env, i, h5, states, actions)
+    # Preserve the released per-episode noise sequence.
+    rng = np.random.default_rng([seed, int(i), 0, 719])
+    low, high = env.action_space.low, env.action_space.high
+    noise = rng.standard_normal(actions.shape) * (fraction * (high - low) / 2)
+    controls = np.clip(actions + noise, low, high).astype(np.float32)
+    observations = np.empty_like(states)
+    for t, action in enumerate(controls):
+        observations[t] = obs
+        obs, _, terminated, truncated, _ = env.step(action)
+        if terminated or truncated:
+            return observations[:t + 1], controls[:t + 1]
+    return observations, controls
 
 
-def _trim_obs_seq(
-    obs_seq: Union[np.ndarray, Dict[str, np.ndarray]],
-    target_len: int,
-) -> Union[np.ndarray, Dict[str, np.ndarray]]:
-    if isinstance(obs_seq, dict):
-        return {k: v[:target_len].copy() for k, v in obs_seq.items()}
-    return obs_seq[:target_len].copy()
+def _noisy_pairs(env, data, ids, seed, expert_dir):
+    """Match each expert trajectory with one noisy replay from its initial state."""
+    env_id = env.spec.id
+    cache_name, fraction = REPLAY_DEFAULTS[env_id]
+    cache = expert_dir / cache_name
+    if not data["dones"][-1]:
+        raise ValueError("Paired evaluation requires complete expert episodes.")
+    if seed == 52 and len(ids) == 200 and cache.is_file():
+        pairs, meta = _load_pairs(cache, env, data, ids, seed)
+        if meta["noise_fraction"] != fraction:
+            raise ValueError(f"Noise fraction in {cache} does not match the evaluation protocol.")
+        return pairs
+
+    with ExitStack() as stack:
+        h5 = None
+        if env_id == "AdroitHandPen-v1":
+            import h5py
+            hdf5 = next((d / "main_data.hdf5" for d in (expert_dir, expert_dir.parent)
+                         if (d / "main_data.hdf5").is_file()), None)
+            if hdf5 is None:
+                raise FileNotFoundError(
+                    f"Place the original Pen main_data.hdf5 in {expert_dir} to replay expert actions. "
+                    f"For seed 52 and 200 pairs, a matching {cache_name} also works."
+                )
+            h5 = stack.enter_context(h5py.File(hdf5, "r"))
+
+        pairs = []
+        for j, i in enumerate(ids, 1):
+            start, end = data["episodes"][int(i)]
+            sl = slice(start, end + 1)
+            pairs.append(_replay_expert(env, h5, i, data["states"][sl], data["actions"][sl], fraction, seed))
+            if j % 25 == 0:
+                print(f"{env_id} {j}/{len(ids)}", flush=True)
+    return pairs
 
 
-def _generate_bad_rollout(
-    env: gym.Env,
-    horizon: int,
-    model: nn.Module,
-    device: torch.device,
-    input_mode: str,
-    obs_keys: Optional[Tuple[str, ...]],
-    obs_horizon: int,
-    rng: np.random.Generator,
-    bad_policy: str,
-    batch_size: int,
-    max_resample_tries: int = 200,
-) -> Tuple[float, int]:
-    """
-    Generate and score one bad/generated trajectory.
-
-    Non-Pen environments:
-      - Keep the previous behavior.
-      - Generate a full bad trajectory.
-      - Require full_len >= expert trajectory length.
-      - Trim the generated trajectory to the expert trajectory length before scoring.
-
-    Pen / AdroitHandPen environments:
-      - Do NOT force generated length to match expert length.
-      - Do NOT require generated length >= expert length.
-      - Use the generated trajectory's own natural episode length.
-      - Accept it only if its true environment cumulative reward is <= -500.
-    """
-    target_horizon = max(1, int(horizon))
-    pen_env = _is_pen_env(env)
-
-    for _ in range(max_resample_tries):
-        raw_obs_full, act_full, env_reward_full, full_len, full_env_return = _rollout_full_bad_episode(
-            env=env,
-            rng=rng,
-            bad_policy=bad_policy,
-            input_mode=input_mode,
-            obs_keys=obs_keys,
-        )
-
-        if pen_env:
-            # For Pen, keep the generated episode at its own natural length.
-            # The only extra constraint is that the generated trajectory's true
-            # cumulative environment reward must be no higher than -500.
-            if full_env_return > PEN_GENERATED_MAX_CUMULATIVE_REWARD:
-                continue
-
-            total = _score_trajectory(
-                model=model,
-                raw_obs_seq=raw_obs_full,
-                act_seq=act_full,
-                device=device,
-                input_mode=input_mode,
-                obs_horizon=obs_horizon,
-                batch_size=batch_size,
-            )
-
-            return total, int(full_len)
-
-        # For non-Pen environments, keep the old length-matching behavior.
-        if full_len < target_horizon:
-            continue
-
-        raw_obs_trim = _trim_obs_seq(raw_obs_full, target_horizon)
-        act_trim = act_full[:target_horizon].copy()
-
-        total = _score_trajectory(
-            model=model,
-            raw_obs_seq=raw_obs_trim,
-            act_seq=act_trim,
-            device=device,
-            input_mode=input_mode,
-            obs_horizon=obs_horizon,
-            batch_size=batch_size,
-        )
-
-        return total, int(act_trim.shape[0])
-
-    if pen_env:
-        raise RuntimeError(
-            f"Failed to sample a Pen generated trajectory with cumulative env reward <= "
-            f"{PEN_GENERATED_MAX_CUMULATIVE_REWARD} after {max_resample_tries} tries. "
-            f"For Pen, generated length is not matched to expert length; it uses its natural episode length."
-        )
-
-    raise RuntimeError(
-        f"Failed to sample a generated trajectory with length >= target expert length "
-        f"{target_horizon} after {max_resample_tries} tries."
-    )
+def _load_pairs(path, env, data, ids, seed):
+    with np.load(path, allow_pickle=False) as f:
+        meta = json.loads(f["metadata"].item())
+        ends, states, actions = f["ends"], f["states"], f["actions"]
+        if (meta["version"] != 1 or meta["env_id"] != env.spec.id or meta["seed"] != seed
+                or meta["num_traj"] != len(ids) or not np.array_equal(ids, f["ids"])
+                or meta["expert_sha256"] != expert_digest(data)
+                or set(meta["calibration_ids"]).intersection(ids)):
+            raise ValueError("Noisy rollouts do not match the expert archive, split, seed, or environment")
+    lens = np.diff(np.r_[0, ends])
+    if (ends.shape != (len(ids),) or ends.dtype.kind not in "iu" or (lens <= 0).any()
+            or states.shape != (ends[-1], data["states"].shape[-1])
+            or actions.shape != (ends[-1], data["actions"].shape[-1])
+            or not np.isfinite(states).all() or not np.isfinite(actions).all()
+            or (actions < env.action_space.low).any() or (actions > env.action_space.high).any()):
+        raise ValueError("Invalid noisy rollout arrays")
+    pairs = []
+    for i, start, end in zip(ids, np.r_[0, ends[:-1]], ends):
+        s, e = data["episodes"][int(i)]
+        if end - start > e - s + 1 or not np.allclose(states[start], data["states"][s], atol=5e-5, rtol=0):
+            raise ValueError(f"Invalid horizon or initial state for episode {i}")
+        pairs.append((states[start:end], actions[start:end]))
+    return pairs, meta
 
 
 # Main
 
-def main() -> None:
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(
-        description="Evaluate a learned reward network by ranking expert vs poor trajectories."
+        description="Rank expert trajectories and their noisy replays using a learned reward network.",
+        allow_abbrev=False,
     )
-    parser.add_argument(
-        "--reward_path",
-        type=str,
-        default=r"results/AdroitHandPen-v1/r_net.pt",
-        help="Path to r_net.pt, e.g. results/PointMaze_UMaze-v3/20260209_102132/r_net.pt",
-    )
-    parser.add_argument(
-        "--cfg",
-        type=str,
-        default=None,
-        help="Optional path to a YAML config containing r_net settings. "
-             "If omitted, the script will try to auto-find one near reward_path.",
-    )
-    parser.add_argument(
-        "--num_traj",
-        type=int,
-        default=200,
-        help="Number of expert trajectories and generated trajectories each.",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=52,
-        help="Random seed.",
-    )
-    parser.add_argument(
-        "--device",
-        type=str,
-        default="auto",
-        help="cpu / cuda / auto",
-    )
-    parser.add_argument(
-        "--env_id",
-        type=str,
-        default=None,
-        help="Optional explicit env id override if the log folder name is not directly usable as a gym id.",
-    )
-    parser.add_argument(
-        "--bad_policy",
-        type=str,
-        default="random",
-        choices=["random", "zero"],
-        help="How to generate poor trajectories.",
-    )
-    parser.add_argument(
-        "--batch_size",
-        type=int,
-        default=4096,
-        help="Batch size used when scoring trajectories.",
-    )
-    parser.add_argument(
-        "--max_resample_tries",
-        type=int,
-        default=200,
-        help="Maximum retries for generated trajectory sampling. Non-Pen requires enough length; Pen requires cumulative env reward <= -500.",
-    )
-    args = parser.parse_args()
+    parser.add_argument("--reward_path", type=Path, required=True, help="Path to the trained r_net.pt.")
+    parser.add_argument("--seed", type=int, default=52, help="Evaluation seed (default: 52).")
+    parser.add_argument("--num_traj", type=int, default=200, help="Number of trajectory pairs (default: 200).")
+    args = parser.parse_args(argv)
+    if args.num_traj < 1:
+        parser.error("--num_traj must be positive")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -1341,17 +1026,24 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
 
-    if args.device == "auto":
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        device = torch.device(args.device)
-
-    reward_path = Path(args.reward_path).resolve()
-    if not reward_path.exists():
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    reward_path = args.reward_path
+    if not reward_path.is_file():
         raise FileNotFoundError(f"Reward checkpoint not found: {reward_path}")
 
-    env_tag = _infer_env_tag_from_reward_path(reward_path)
-    expert_npz = _find_expert_npz(env_tag, env_id_override=args.env_id)
+    obj = _load_torch_object(reward_path, device=device)
+    embedded = getattr(obj, "_metadata", {}).get("", {}).get("lfirl", {})
+    cfg = embedded.get("config", {})
+    if not cfg:
+        cfg_file = _find_reward_cfg_file(reward_path)
+        cfg = _load_yaml_dict(cfg_file) if cfg_file else {}
+    env_tag = _infer_env_tag_from_reward_path(Path.cwd() / reward_path)
+    env_id = (embedded.get("training", {}).get("env_id") or cfg.get("env_id")
+              or _recover_env_id_from_env_tag(env_tag) or env_tag)
+    if env_id not in REPLAY_DEFAULTS:
+        parser.error("Trajectory classification supports Push-T and Adroit Hand Pen. "
+                     "PointMaze and Franka Kitchen use SAC evaluation in train_lfirl.py.")
+    expert_npz = _find_expert_npz(reward_path, env_id, cfg)
     expert_buf = _load_expert_buffer(expert_npz)
 
     episodes: List[Tuple[int, int]] = expert_buf["episodes"]
@@ -1359,113 +1051,54 @@ def main() -> None:
     if num_expert_available <= 0:
         raise RuntimeError("The expert trajectory archive contains no episodes.")
 
-    env_candidates = _candidate_env_ids_from_tag(env_tag, env_id_override=args.env_id)
-    env, resolved_env_id = _make_env_from_candidates(env_candidates)
-    pen_env = _is_pen_env(env)
-
-    model, runtime_meta = _load_reward_model(
-        reward_path=reward_path,
-        device=device,
-        expert_buf=expert_buf,
-        cfg_path=args.cfg,
-    )
-
+    model, runtime_meta = _load_reward_model(obj, device, expert_buf, cfg)
     input_mode = str(runtime_meta["input_mode"])
     obs_horizon = int(runtime_meta["obs_horizon"])
-
-    obs_keys: Optional[Tuple[str, ...]] = expert_buf["obs_keys"]
-    states = expert_buf["states"]
-    actions = expert_buf["actions"]
-    states_dict = expert_buf["states_dict"]
+    if input_mode != "flat":
+        raise ValueError("Noisy expert replay requires flat observations.")
+    obs_source, action_stats = _restore_preprocessing(
+        model, reward_path, expert_buf, input_mode, device, cfg, embedded
+    )
 
     rng = np.random.default_rng(args.seed)
-
     chosen_ep_ids = _sample_episode_ids(num_expert_available, args.num_traj, rng=rng)
-
-    expert_scores: List[float] = []
-    expert_lengths: List[int] = []
-
-    for ep_id in chosen_ep_ids:
-        s, e = episodes[int(ep_id)]
-        traj_len = int(e - s + 1)
-
-        if input_mode == "dict":
-            if states_dict is None:
-                raise RuntimeError("Model expects dict observations, but expert npz does not contain states_dict.")
-            raw_obs_seq = {k: v[s:e + 1].astype(np.float32) for k, v in states_dict.items()}
-        else:
-            raw_obs_seq = states[s:e + 1].astype(np.float32)
-
-        act_seq = actions[s:e + 1].astype(np.float32)
-
-        total = _score_trajectory(
-            model=model,
-            raw_obs_seq=raw_obs_seq,
-            act_seq=act_seq,
-            device=device,
-            input_mode=input_mode,
-            obs_horizon=obs_horizon,
-            batch_size=args.batch_size,
-        )
-
-        expert_scores.append(total)
-        expert_lengths.append(traj_len)
-
-    generated_scores: List[float] = []
-    generated_lengths: List[int] = []
-
-    for horizon in expert_lengths:
-        total, realized_len = _generate_bad_rollout(
-            env=env,
-            horizon=horizon,
-            model=model,
-            device=device,
-            input_mode=input_mode,
-            obs_keys=obs_keys,
-            obs_horizon=obs_horizon,
-            rng=rng,
-            bad_policy=args.bad_policy,
-            batch_size=args.batch_size,
-            max_resample_tries=args.max_resample_tries,
-        )
-        generated_scores.append(total)
-        generated_lengths.append(realized_len)
-
+    env = make_env(env_id)
     try:
+        pairs = _noisy_pairs(env, expert_buf, chosen_ep_ids, args.seed, expert_npz.parent)
+    finally:
         env.close()
-    except Exception:
-        pass
 
-    if len(expert_lengths) != len(generated_lengths):
-        raise RuntimeError(
-            f"Length list size mismatch: len(expert_lengths)={len(expert_lengths)}, "
-            f"len(generated_lengths)={len(generated_lengths)}"
+    def score(states, actions):
+        return _score_trajectory(
+            model, states, actions, device, input_mode, obs_horizon,
+            action_stats=action_stats,
         )
 
-    mismatch_pairs = [
-        (i, el, gl)
-        for i, (el, gl) in enumerate(zip(expert_lengths, generated_lengths))
-        if int(el) != int(gl)
-    ]
+    expert_scores, expert_lengths = [], []
+    generated_scores, generated_lengths = [], []
+    for ep_id, (noisy_states, noisy_actions) in zip(chosen_ep_ids, pairs):
+        start, end = episodes[int(ep_id)]
+        sl = slice(start, end + 1)
+        expert_scores.append(score(expert_buf["states"][sl], expert_buf["actions"][sl]))
+        expert_lengths.append(end - start + 1)
+        generated_scores.append(score(noisy_states, noisy_actions))
+        generated_lengths.append(len(noisy_actions))
 
-    if (not pen_env) and len(mismatch_pairs) > 0:
-        preview = mismatch_pairs[:10]
-        raise RuntimeError(
-            "Generated trajectories were not trimmed to expert lengths correctly. "
-            f"First mismatches: {preview}"
-        )
-
-    if pen_env and len(mismatch_pairs) > 0:
-        print(
-            "[Pen] Length matching is intentionally disabled. "
-            f"Expert/generated length mismatches are allowed. First mismatches: {mismatch_pairs[:10]}"
-        )
+    shortened = sum(a != b for a, b in zip(expert_lengths, generated_lengths))
+    if shortened:
+        print(f"Noisy trajectories ending before the full expert horizon: {shortened}")
 
     k = int(args.num_traj)
     scores = np.asarray(expert_scores + generated_scores, dtype=np.float64)
     gt = np.asarray([1] * k + [0] * k, dtype=np.int64)
 
     order = np.argsort(-scores, kind="mergesort")
+    cutoff_gap = scores[order[k - 1]] - scores[order[k]]
+    if cutoff_gap == 0:
+        # Experts are listed first. Resolve ties without using that label order.
+        tied = np.flatnonzero(scores[order] == scores[order[k]])
+        order[tied] = np.random.default_rng(args.seed).permutation(order[tied])
+        print(f"Cutoff tie among {len(tied)} trajectories, resolved using seed {args.seed}.")
     pred = np.zeros_like(gt)
     pred[order[:k]] = 1
 
@@ -1481,28 +1114,28 @@ def main() -> None:
     print("=" * 80)
     print(f"Reward checkpoint : {reward_path}")
     print(f"Inferred env tag  : {env_tag}")
-    print(f"Resolved env id   : {resolved_env_id}")
-    print(f"Env candidates    : {env_candidates}")
+    print(f"Resolved env id   : {env_id}")
     print(f"Expert npz        : {expert_npz}")
     print(f"Device            : {device}")
     print(f"Model input mode  : {input_mode}")
     print(f"Obs horizon       : {obs_horizon}")
-    print(f"Bad policy        : {args.bad_policy}")
-    print(f"Pen env detected  : {pen_env}")
-    if pen_env:
-        print(f"Pen gen reward cap: cumulative env reward <= {PEN_GENERATED_MAX_CUMULATIVE_REWARD}")
+    print(f"Obs normalization : {obs_source}")
+    print(f"Action normalized : {action_stats is not None}")
+    print("Comparison        : noisy_expert")
     print(f"Expert available  : {num_expert_available}")
     print(f"Expert sampled    : {k}")
     print(f"Generated sampled : {k}")
     print("-" * 80)
     print(f"Expert length mean: {np.mean(expert_lengths):.6f}")
     print(f"Gen length mean   : {np.mean(generated_lengths):.6f}")
-    print(f"Length aligned    : {all(int(a) == int(b) for a, b in zip(expert_lengths, generated_lengths)) if not pen_env else 'skipped for Pen'}")
+    print(f"Length aligned    : {not shortened}")
     print("-" * 80)
     print(f"Expert score mean : {np.mean(expert_scores):.6f}")
     print(f"Expert score std  : {np.std(expert_scores):.6f}")
     print(f"Gen score mean    : {np.mean(generated_scores):.6f}")
     print(f"Gen score std     : {np.std(generated_scores):.6f}")
+    print(f"Expert min - generated max: {min(expert_scores) - max(generated_scores):.9g}")
+    print(f"Cutoff gap        : {cutoff_gap:.9g}")
     print("-" * 80)
     print(f"TP                : {tp}")
     print(f"TN                : {tn}")
@@ -1510,6 +1143,7 @@ def main() -> None:
     print(f"FN                : {fn}")
     print(f"Overlap rate      : {overlap_rate:.6f}  ({overlap_rate * 100.0:.2f}%)")
     print("=" * 80)
+    Logger.record_accuracy(reward_path.parent / "results.csv", overlap_rate * 100.0)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,6 @@
 ﻿from __future__ import annotations
 
 import os
-import sys
 import argparse
 import yaml
 import time
@@ -10,7 +9,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import gymnasium as gym
+from utils.gym_compat import gym
 from tqdm import tqdm
 from typing import Optional, Dict, Any, Tuple, Union, List
 
@@ -19,21 +18,18 @@ from utils.utils import (
     evaluate_policy_receding,
     compute_obs_stats_flat,
     compute_obs_stats_dict,
-    _collate_obs_list,
-    canonicalize_obs,
+    seed_everything,
 )
-from utils.preprocess import (
-    make_action_tensor,
-    windowize_obs,
-    get_traj_slices_prefer_offline,
-)
+from utils.transitions import TransitionBuffer, reference_data, combine, expert_source
+from utils.expert_identity import expert_digest, load_expert_arrays
 from utils.logger import Logger
-from utils.evaluation import evaluate_reward_via_sac
+from utils.cuda_step import CudaStep, DeviceMoments, terminal_mean_square
 
 from policy_training.train_diffusion_policy import (
     train_diffusion_policy,
     build_diffusion_policy_model,
     get_policy_checkpoint_candidates,
+    policy_fingerprint,
     resolve_policy_backend,
 )
 from models.diffusion_model import DiffusionPolicyTimeseries
@@ -59,207 +55,6 @@ def ensure_dirs(*paths):
 def load_yaml(path: str) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
-
-
-def _resolve_sb3_policy_name(observation_space: gym.Space, requested_policy: Optional[str]) -> str:
-    policy = str(requested_policy).strip() if requested_policy is not None else "auto"
-    if policy and policy.lower() != "auto":
-        return policy
-    return "MultiInputPolicy" if isinstance(observation_space, gym.spaces.Dict) else "MlpPolicy"
-
-
-def _format_action_for_env_step(action: Any, action_space: gym.Space):
-    if isinstance(action_space, gym.spaces.Discrete):
-        return int(np.asarray(action).item())
-
-    arr = np.asarray(action, dtype=np.float32)
-    shape = getattr(action_space, "shape", None)
-    if shape is not None:
-        arr = arr.reshape(shape)
-    return arr
-
-
-def _format_action_for_storage(action: Any, action_space: gym.Space) -> np.ndarray:
-    if isinstance(action_space, gym.spaces.Discrete):
-        idx = int(np.asarray(action).item())
-        vec = np.zeros((action_space.n,), dtype=np.float32)
-        vec[idx] = 1.0
-        return vec
-
-    arr = np.asarray(action, dtype=np.float32).reshape(-1)
-    return arr.astype(np.float32, copy=False)
-
-
-def _stack_canonical_obs_records(
-    obs_records: List[Union[np.ndarray, Dict[str, np.ndarray]]]
-) -> Tuple[np.ndarray, Optional[Dict[str, np.ndarray]]]:
-    if len(obs_records) == 0:
-        raise RuntimeError("Cannot stack empty observation records.")
-
-    first = obs_records[0]
-    if isinstance(first, dict):
-        keys = sorted(first.keys())
-        states_dict = {
-            k: np.stack(
-                [np.asarray(obs[k], dtype=np.float32).reshape(-1) for obs in obs_records],
-                axis=0,
-            ).astype(np.float32)
-            for k in keys
-        }
-        states = np.concatenate([states_dict[k] for k in keys], axis=1).astype(np.float32)
-        return states, states_dict
-
-    states = np.stack(
-        [np.asarray(obs, dtype=np.float32).reshape(-1) for obs in obs_records],
-        axis=0,
-    ).astype(np.float32)
-    return states, None
-
-
-def _count_transitions_from_slices(traj_slices: List[Tuple[int, int]]) -> int:
-    total = 0
-    for start, end_exclusive in traj_slices:
-        total += max(0, int(end_exclusive) - int(start) - 1)
-    return total
-
-
-def _count_batches(total_transitions: int, batch_size: int) -> int:
-    if total_transitions <= 0:
-        return 0
-    return (int(total_transitions) + int(batch_size) - 1) // int(batch_size)
-
-
-def collect_online_rollout_source(
-    *,
-    env_id: str,
-    online_cfg: dict,
-    num_trajectories: int,
-    base_seed: int,
-) -> Dict[str, Any]:
-    algo = str(online_cfg.get("algorithm", "ppo")).lower()
-    if algo != "ppo":
-        raise ValueError(f"Unsupported online.algorithm='{algo}'. Expected 'ppo'.")
-
-    try:
-        from stable_baselines3 import PPO
-    except Exception as e:
-        raise RuntimeError(
-            "Online V/R rollout collection requires stable-baselines3 PPO, "
-            f"but the import failed under Python '{sys.executable}': {e}"
-        )
-
-    if num_trajectories <= 0:
-        raise RuntimeError("online.num_trajectories must be > 0.")
-
-    seed_offset = int(online_cfg.get("seed_offset", 100000))
-    rollout_seed = int(online_cfg.get("seed", base_seed + seed_offset))
-    deterministic = bool(online_cfg.get("deterministic", False))
-    requested_device = str(online_cfg.get("device", "auto")).lower()
-    sb3_device = requested_device if requested_device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
-
-    rollout_env = make_env(env_id, seed=rollout_seed)
-    try:
-        sb3_policy = _resolve_sb3_policy_name(
-            rollout_env.observation_space,
-            online_cfg.get("policy", "auto"),
-        )
-
-        ppo_kwargs: Dict[str, Any] = dict(
-            policy=sb3_policy,
-            env=rollout_env,
-            verbose=int(online_cfg.get("verbose", 0)),
-            seed=rollout_seed,
-            device=sb3_device,
-            n_steps=max(int(online_cfg.get("n_steps", 2048)), 2),
-            batch_size=max(int(online_cfg.get("batch_size", 64)), 2),
-            learning_rate=float(online_cfg.get("learning_rate", 3e-4)),
-            gamma=float(online_cfg.get("gamma", 0.99)),
-            n_epochs=max(int(online_cfg.get("n_epochs", 10)), 1),
-        )
-        policy_kwargs = online_cfg.get("policy_kwargs", None)
-        if isinstance(policy_kwargs, dict) and len(policy_kwargs) > 0:
-            ppo_kwargs["policy_kwargs"] = policy_kwargs
-
-        model = PPO(**ppo_kwargs)
-
-        obs_records: List[Union[np.ndarray, Dict[str, np.ndarray]]] = []
-        action_records: List[np.ndarray] = []
-        done_records: List[bool] = []
-        traj_slices: List[Tuple[int, int]] = []
-        episode_lengths: List[int] = []
-        cursor = 0
-
-        print(
-            f"[Online] Collecting {num_trajectories} trajectories using initialized PPO "
-            f"(policy={sb3_policy}, deterministic={deterministic}, device={sb3_device})."
-        )
-
-        for ep in range(num_trajectories):
-            obs_raw, _info = rollout_env.reset(seed=rollout_seed + ep)
-            ep_obs: List[Union[np.ndarray, Dict[str, np.ndarray]]] = []
-            ep_actions: List[np.ndarray] = []
-            ep_dones: List[bool] = []
-            done = False
-
-            while not done:
-                ep_obs.append(canonicalize_obs(obs_raw))
-
-                action_pred, _state = model.predict(obs_raw, deterministic=deterministic)
-                env_action = _format_action_for_env_step(action_pred, rollout_env.action_space)
-                stored_action = _format_action_for_storage(env_action, rollout_env.action_space)
-
-                obs_raw, _reward, terminated, truncated, _info = rollout_env.step(env_action)
-                done = bool(terminated or truncated)
-
-                ep_actions.append(stored_action)
-                ep_dones.append(done)
-
-            if len(ep_actions) == 0:
-                continue
-
-            obs_records.extend(ep_obs)
-            action_records.extend(ep_actions)
-            done_records.extend(ep_dones)
-            traj_slices.append((cursor, cursor + len(ep_actions)))
-            episode_lengths.append(len(ep_actions))
-            cursor += len(ep_actions)
-
-        del model
-
-    finally:
-        rollout_env.close()
-
-    if cursor <= 0 or len(traj_slices) == 0:
-        raise RuntimeError("Online PPO rollout collection produced no usable trajectories.")
-
-    states, states_dict = _stack_canonical_obs_records(obs_records)
-    actions = np.stack(action_records, axis=0).astype(np.float32)
-    dones = np.asarray(done_records, dtype=np.bool_)
-
-    mean_len = float(np.mean(episode_lengths)) if episode_lengths else 0.0
-    print(
-        f"[Online] Ready: episodes={len(traj_slices)} | steps={cursor} | "
-        f"mean_ep_len={mean_len:.1f}"
-    )
-
-    return dict(
-        name="online_ppo_init",
-        states_src=states_dict if states_dict is not None else states,
-        states=states,
-        states_dict=states_dict,
-        actions=actions,
-        dones=dones,
-        traj_slices=traj_slices,
-    )
-
-
-@torch.no_grad()
-def soft_update(target: torch.nn.Module, source: torch.nn.Module, tau: float = 0.005):
-    """Polyak / EMA update: target <- (1-tau)*target + tau*source."""
-    for p_t, p in zip(target.parameters(), source.parameters()):
-        p_t.data.lerp_(p.data, tau)
-    for b_t, b in zip(target.buffers(), source.buffers()):
-        b_t.data.copy_(b.data)
 
 
 class RunningMeanStd:
@@ -396,10 +191,16 @@ def load_dp_with_normalizer_preload(
     offline: OfflineDataset,
     policy_obs_keys: Optional[List[str]],
     device: torch.device,
+    expected_fingerprint: Optional[str] = None,
     mode: str = "gaussian",
     max_samples: int = 200000,
 ) -> Tuple[List[str], List[str]]:
-    raw_state = torch.load(ckpt_path, map_location=device)
+    raw_state = torch.load(ckpt_path, map_location=device, weights_only=True)
+    fingerprint = getattr(raw_state, "_metadata", {}).get("", {}).get("lfirl_fingerprint")
+    if expected_fingerprint is not None and fingerprint is not None and fingerprint != expected_fingerprint:
+        raise ValueError(f"Policy data or configuration changed. Move {ckpt_path} before pretraining again.")
+    if fingerprint is None:
+        print("[Policy] Existing weights have no embedded data/config fingerprint.")
     missing, unexpected = dp_model.load_state_dict(raw_state, strict=False)
 
     # If normalizer params appear in ckpt but are unexpected, it means normalizer structure not created yet.
@@ -425,7 +226,7 @@ def load_dp_with_normalizer_preload(
 def dp_action_score_from_policy(
     dp_model: DiffusionPolicyTimeseries,
     obs_t: ObsType,
-    action_t: torch.Tensor,  # [B,A] or [A]
+    action_seq: torch.Tensor,  # [B,Tp,A] in environment coordinates
     device: torch.device,
     policy_obs_keys: Optional[List[str]],
     t_eval: Optional[int] = None,
@@ -442,21 +243,11 @@ def dp_action_score_from_policy(
     # obs -> [B,To,S]
     obs_batch = _build_flat_obs_for_policy(obs_t, policy_obs_keys, device=device)
 
-    # action -> [B,A]
-    if not isinstance(action_t, torch.Tensor):
-        action_b = torch.as_tensor(action_t, dtype=torch.float32, device=device)
-    else:
-        action_b = action_t.to(device=device, dtype=torch.float32)
-    if action_b.dim() == 1:
-        action_b = action_b.unsqueeze(0)
-
-    B, A = action_b.shape
-    Tp = int(dp_model.n_action_steps)
-    actions_seq = action_b.unsqueeze(1).repeat(1, Tp, 1)  # [B,Tp,A]
-
+    if action_seq.ndim != 3 or action_seq.shape[1] != dp_model.n_action_steps:
+        raise ValueError("Provide an episode-bounded action chunk starting at t")
     g_star = dp_model.score_first_action(
         obs=obs_batch,
-        action_seq=actions_seq,
+        action_seq=action_seq,
         t_eval=t_eval,
     )  # [B,A]
 
@@ -510,9 +301,12 @@ def train_qhat_LFIRL_step(
     device: torch.device,
     policy_obs_keys: Optional[List[str]],
     q_loss_cfg: dict,
+    action_seq: torch.Tensor,
+    action_scale: torch.Tensor,
+    action_center: torch.Tensor,
     action_low: np.ndarray,
     action_high: np.ndarray,
-) -> float:
+) -> torch.Tensor:
     """
     Stage1:
       - LFIRL gradient matching: || dQhat/da - score_dp ||^2
@@ -534,28 +328,37 @@ def train_qhat_LFIRL_step(
     if dp_t_eval is not None and dp_t_eval < 0:
         dp_t_eval = None
 
+    match_noisy = bool(q_loss_cfg.get("match_noisy_action", False))
     with torch.no_grad():
-        g_star = dp_action_score_from_policy(
-            dp_model=dp_model,
-            obs_t=obs,
-            action_t=action,
-            device=device,
-            policy_obs_keys=policy_obs_keys,
-            t_eval=dp_t_eval,
-        )
-        g_star = beta_scale * g_star  # [B,A]
+        if match_noisy:
+            g_star, noisy = dp_model.score_first_action(
+                obs=_build_flat_obs_for_policy(obs, policy_obs_keys, device=device),
+                action_seq=action_seq, t_eval=dp_t_eval, return_noisy_action=True)
+            gradient_action = (noisy - action_center) / action_scale
+        else:
+            g_star = dp_action_score_from_policy(
+                dp_model=dp_model, obs_t=obs, action_seq=action_seq, device=device,
+                policy_obs_keys=policy_obs_keys, t_eval=dp_t_eval)
+            gradient_action = action
+        g_star = beta_scale * g_star
 
     g_hat = q_hat.q_grad_wrt_action(
         obs=obs,
-        action=action,
+        action=gradient_action,
         retain_graph=True,
         create_graph=True,
     )
     if g_hat.dim() > 2:
         g_hat = g_hat.view(g_hat.size(0), -1)
+    # u = (a - center) / scale. Match both derivatives in the original
+    # environment units, preserving the relative weight of the margin loss.
+    # Computing the MSE in u instead multiplies it by 256**2 on Push-T.
+    g_hat = g_hat / action_scale
 
     if use_huber:
         grad_loss = F.smooth_l1_loss(g_hat, g_star, beta=huber_delta)
+    elif match_noisy:
+        grad_loss = (g_hat - g_star).square().sum(dim=-1).mean()
     else:
         grad_loss = F.mse_loss(g_hat, g_star)
 
@@ -567,7 +370,17 @@ def train_qhat_LFIRL_step(
         low = torch.as_tensor(action_low, dtype=torch.float32, device=device).view(1, A)
         high = torch.as_tensor(action_high, dtype=torch.float32, device=device).view(1, A)
 
-        rand_actions = low + (high - low) * torch.rand((B * rank_samples, A), device=device)
+        radius = q_loss_cfg.get("rank_radius_fraction")
+        if radius is not None:
+            if not 0 < float(radius) <= 1:
+                raise ValueError("rank_radius_fraction must lie in (0, 1]")
+            # Uniform in the local box intersected with the action bounds.
+            extent = (high - low) * float(radius)
+            anchor = action.clamp(min=low, max=high)
+            low = torch.maximum(low, anchor - extent)
+            high = torch.minimum(high, anchor + extent)
+        u = torch.rand((rank_samples, B, A), device=device)
+        rand_actions = (low + (high - low) * u).reshape(-1, A)
         if isinstance(obs, dict):
             obs_rep = {k: v.repeat(rank_samples, 1, 1) for k, v in obs.items()}
         else:
@@ -591,7 +404,7 @@ def train_qhat_LFIRL_step(
         torch.nn.utils.clip_grad_norm_(q_hat.parameters(), clip_grad_norm)
     q_optim.step()
 
-    return float(loss.item())
+    return loss.detach()
 
 
 def _backup_value_from_qhat(
@@ -745,7 +558,8 @@ def train_b_offset_step(
     action_low: np.ndarray,
     action_high: np.ndarray,
     cfg: dict,
-) -> float:
+    static_anchors: bool = False,
+) -> torch.Tensor:
     """
     Stage II in LFIRL:
       freeze Qhat and the initial V, then learn the state-only offset b(s)
@@ -792,7 +606,19 @@ def train_b_offset_step(
         loss = loss + offset_l2_reg * b_s.pow(2).mean()
 
     terminal_mask = done_f > 0.5
-    if terminal_anchor_weight > 0.0 and bool(terminal_mask.any().item()):
+    if terminal_anchor_weight > 0.0 and static_anchors:
+        # Avoid a host round trip and a variable-length index on each batch.
+        # Draw from the same uniform distribution, retaining terminal rows only.
+        term_actions = _sample_uniform_actions(
+            num_actions=len(action) * terminal_action_samples, action_dim=action_dim,
+            action_low=action_low, action_high=action_high, device=device,
+        )
+        with torch.no_grad():
+            repeated = _repeat_obs_for_samples(next_obs, terminal_action_samples)
+            q_term = _qhat_value(q_hat, repeated, term_actions).view(terminal_action_samples, -1)
+        terminal_loss = terminal_mean_square(q_term + b_next.unsqueeze(0), terminal_mask)
+        loss = loss + terminal_anchor_weight * terminal_loss
+    elif terminal_anchor_weight > 0.0 and bool(terminal_mask.any().item()):
         term_obs = _select_obs_by_mask(next_obs, terminal_mask)
         term_count = int(terminal_mask.sum().item())
         term_obs_rep = _repeat_obs_for_samples(term_obs, terminal_action_samples)
@@ -815,7 +641,7 @@ def train_b_offset_step(
         torch.nn.utils.clip_grad_norm_(b_net.parameters(), clip_grad_norm)
     b_optim.step()
 
-    return float(loss.item())
+    return loss.detach()
 
 
 class QHatOnlyWrapper(nn.Module):
@@ -852,11 +678,21 @@ class QFullWrapper(nn.Module):
         return self.forward(obs, action)
 
 
+def _stable_gumbel(diff: torch.Tensor, beta: float) -> torch.Tensor:
+    """Gumbel objective times a detached, positive scalar per batch.
+
+    Keep the largest exponent at most 10 without clipping any residual.
+    The gradient direction is unchanged, even when exp(z) would overflow.
+    """
+    z = diff / beta
+    shift = (z.detach().amax() - 10.).clamp_min(0.)
+    return torch.expm1(z - shift) - torch.expm1(-shift) - z * torch.exp(-shift)
+
+
 def _gumbel_rescale_loss(diff: torch.Tensor, alpha: float, max_clip: Optional[float] = None) -> torch.Tensor:
     z = diff / float(alpha)
     if max_clip is not None:
-        max_clip_t = torch.as_tensor(max_clip, dtype=z.dtype, device=z.device)
-        z = torch.minimum(z, max_clip_t)
+        z = z.clamp_max(float(max_clip))
 
     max_z = torch.max(z)
     max_z = torch.where(max_z < -1.0, torch.full_like(max_z, -1.0), max_z)
@@ -874,8 +710,7 @@ def _expectile_loss(diff: torch.Tensor, expectile: float) -> torch.Tensor:
 
 def _grad_gumbel(x: torch.Tensor, alpha: float, clip_max: float = 7.0) -> torch.Tensor:
     if clip_max is not None:
-        clip_max_t = torch.as_tensor(clip_max, dtype=x.dtype, device=x.device)
-        x = torch.minimum(x, clip_max_t)
+        x = x.clamp_max(float(clip_max))
 
     x_max = torch.max(x)
     x_max = torch.where(x_max < -1.0, torch.full_like(x_max, -1.0), x_max)
@@ -957,7 +792,7 @@ def train_v_function_step(
     obs: ObsType,
     action: torch.Tensor,
     cfg: dict,
-) -> float:
+) -> torch.Tensor:
     v_net.train()
     loss_cfg = cfg.get("loss", {}) if isinstance(cfg, dict) else {}
     loss_type = str(loss_cfg.get("type", "gumbel")).lower()
@@ -984,6 +819,11 @@ def train_v_function_step(
 
     if loss_type == "expectile":
         loss_vec = _expectile_loss(diff, expectile=expectile)
+    elif loss_type == "gumbel_stable":
+        loss_vec = _stable_gumbel(diff, beta)
+    elif loss_type == "gumbel_exact":
+        z = diff / beta
+        loss_vec = torch.expm1(z) - z
     else:
         if log_loss:
             loss_vec = _gumbel_log_loss(diff, alpha=beta, clip_max=clip_max)
@@ -994,9 +834,54 @@ def train_v_function_step(
 
     v_optim.zero_grad(set_to_none=True)
     loss_v.backward()
+    # The exact exponential objective can otherwise leave Adam's second
+    # moments dominated by a few early outliers for the entire V fit.
+    clip_grad = float(loss_cfg.get("clip_grad_norm", 0.0))
+    if clip_grad > 0:
+        torch.nn.utils.clip_grad_norm_(v_net.parameters(), clip_grad)
     v_optim.step()
 
-    return float(loss_v.item())
+    return loss_v.detach()
+
+
+@torch.no_grad()
+def _condition_reward_actions(net, obs, actions, gain):
+    """Fit an affine change of coordinates on training demonstrations only."""
+    if not net.include_action or not math.isfinite(gain) or gain <= 0:
+        raise ValueError("expert_residual_gain requires actions and a finite positive gain")
+    # Keep the features fixed so the training-only regression stays valid.
+    net.obs_encoder.requires_grad_(False)
+    h = net.obs_encoder(net._norm_obs(obs)).double()
+    a = actions.double()
+    x, y = h - h.mean(0), a - a.mean(0)
+    gram = x.T @ x
+    gram.diagonal().add_(1e-3 * len(x))
+    coef = torch.linalg.solve(gram, x.T @ y)
+    shift = (a.mean(0) - h.mean(0) @ coef).float()
+    coef = coef.float()
+    residual = actions - (h.float() @ coef + shift)
+    scale = gain / residual.std(0).clamp_min(1e-2)
+    layer, dim = net.mlp[0], h.shape[1]
+
+    def transform(module, inputs):
+        features, act = inputs[0].split((dim, actions.shape[1]), dim=1)
+        return torch.cat((features, (act - (features @ coef + shift)) * scale), dim=1)
+
+    handle = layer.register_forward_pre_hook(transform)
+
+    @torch.no_grad()
+    def fold():
+        # Express the same predictor in raw action coordinates for r_net.pt.
+        sample = torch.cat((h[:256].float(), actions[:256]), dim=1)
+        expected = net.mlp(sample)
+        handle.remove()
+        wa = layer.weight[:, dim:]
+        wa.mul_(scale)
+        layer.weight[:, :dim].sub_(wa @ coef.T)
+        layer.bias.sub_(wa @ shift)
+        torch.testing.assert_close(net.mlp(sample), expected, rtol=1e-4, atol=1e-4)
+
+    return fold
 
 
 def train_reward_function_step(
@@ -1012,7 +897,7 @@ def train_reward_function_step(
     gamma: float,
     r_loss_cfg: dict,
     r_rms: RunningMeanStd,
-) -> Tuple[float, float]:
+) -> Tuple[torch.Tensor, torch.Tensor]:
     r_loss_cfg = r_loss_cfg or {}
     r_clip = float(r_loss_cfg.get("target_clip", 1e6))
     huber_delta = float(r_loss_cfg.get("huber_delta", 1.0))
@@ -1059,7 +944,7 @@ def train_reward_function_step(
         torch.nn.utils.clip_grad_norm_(r_net.parameters(), clip_grad)
     r_optim.step()
 
-    return float(train_loss.item()), float(unnorm_mse.item())
+    return train_loss.detach(), unnorm_mse.detach()
 
 
 def main():
@@ -1070,9 +955,39 @@ def main():
         default=os.path.join("environments", "AdroitHandPen-v1.yml"),
         help="Path to environment YAML",
     )
+    seeds = parser.add_mutually_exclusive_group()
+    seeds.add_argument("--seed", type=int, help="Override both policy and IRL seeds")
+    seeds.add_argument("--irl-seed", type=int, help="Change only the reward recovery seed, keeping policy.seed")
+    parser.add_argument("--cuda-graphs", action="store_true",
+                        help="Replay fixed-shape optimizer steps on CUDA, with eager partial batches")
+    parser.add_argument("--quick", action="store_true",
+                        help="Reduced training budget for a single-GPU diagnostic, keeping all demonstrations")
+    parser.add_argument("--reference", choices=["uniform", "expert_only"],
+                        help="Select reference rollouts or the released expert-only training sources")
+    how = parser.add_mutually_exclusive_group()
+    how.add_argument("--prepare-reference", action="store_true", help="Cache reference data and stop")
+    how.add_argument("--offline-only", action="store_true", help="Require cached expert and reference archives")
+    parser.add_argument("--sac", action="store_true", help="Run downstream SAC after saving (optional for classification)")
     args = parser.parse_args()
 
     cfg = load_yaml(args.cfg)
+    if args.cuda_graphs:
+        cfg.setdefault("irl", {})["cuda_graphs"] = True
+    if args.quick:
+        cfg["policy"].update(epochs=12, eval_interval=3, eval_episodes=0,
+                             down_dims=[64, 128, 256], diffusion_step_embed_dim=128)
+        cfg["irl"].update(batch_size=512, qhat_passes=12, b_passes=8,
+                          initial_v_passes=12, calibrated_v_passes=12, v_passes=12, r_passes=16)
+        cfg["evaluate_sac"] = False
+        cfg["run_type"] = "quick_diagnostic"
+        print("[Quick] Reduced policy width, epochs and IRL passes.")
+    if args.seed is not None:
+        cfg["policy"]["seed"] = args.seed
+        cfg.setdefault("irl", {})["seed"] = args.seed
+    elif args.irl_seed is not None:
+        cfg.setdefault("irl", {})["seed"] = args.irl_seed
+    if args.reference is not None:
+        cfg.setdefault("reference", {}).update(enabled=args.reference == "uniform", algorithm="uniform")
     env_id = cfg["env_id"]
     p = cfg["policy"]
     paths = cfg["paths"]
@@ -1082,14 +997,19 @@ def main():
     v_cfg = cfg.get("v_net", {})
     r_cfg = cfg.get("r_net", {})
     irl_cfg = cfg.get("irl", {})
-    online_cfg = cfg.get("online", {})
+    reference = cfg.get("reference", {})
+    policy_seed = int(p["seed"])
+    irl_seed = int(irl_cfg.get("seed", policy_seed))
+    seed_everything(policy_seed)
 
     q_loss_cfg = q_cfg.get("loss", {}) if isinstance(q_cfg, dict) else {}
     b_loss_cfg = b_cfg.get("loss", {}) if isinstance(b_cfg, dict) else {}
     r_loss_cfg = r_cfg.get("loss", {}) if isinstance(r_cfg, dict) else {}
 
     gamma = float(irl_cfg.get("gamma", 0.99))
-    ema_tau = float(irl_cfg.get("ema_tau", 0.005))
+    ema_tau = float(irl_cfg.get("ema_tau", 1.0))
+    if not 0 < ema_tau <= 1:
+        raise ValueError("irl.ema_tau must be in (0, 1]")
     batch_size = int(irl_cfg.get("batch_size", p.get("batch_size", 256)))
 
     # stage passes (new names + backward compatible)
@@ -1104,22 +1024,50 @@ def main():
     enable_b_training_for_flow_matching = bool(
         irl_cfg.get("enable_b_training_for_flow_matching", True)
     )
-    use_online_vr = bool(online_cfg.get("enabled", False))
 
     dp_norm_mode = str(irl_cfg.get("dp_norm_mode", "gaussian"))
     dp_norm_max = int(irl_cfg.get("dp_norm_max_samples", 200000))
 
     ensure_dirs(paths["pretrained_dir"], paths["expert_dir"], paths["results_dir"])
 
+    ref_enabled = bool(reference.get("enabled", False))
+    ref_seed = int(reference.get("seed", irl_seed + int(reference.get("seed_offset", 100000))))
+    ref_count = int(reference.get("num_trajectories") or p["num_expert"])
+    ref_path = None
+    if ref_enabled:
+        if reference.get("algorithm", "uniform") != "uniform":
+            raise ValueError("Only the bounded uniform reference is implemented")
+        print(f"[Reference] Uniform, seed={ref_seed}, episodes={ref_count}")
+        ref, ref_path = reference_data(env_id, ref_count, ref_seed,
+                                       os.path.join(paths["expert_dir"], "reference"),
+                                       offline_only=args.offline_only)
+        print(f"[Reference] {ref_path}")
+    elif args.prepare_reference:
+        parser.error("Reference disabled. Use --reference uniform to generate rollouts.")
+    if args.prepare_reference:
+        return
+    if args.offline_only:
+        from datasets.dataset import _safe_id_for_filename
+        archive = os.path.join(paths["expert_dir"], _safe_id_for_filename(env_id) + "_trajectories.npz")
+        if not os.path.isfile(archive):
+            raise FileNotFoundError(f"Missing expert archive: {archive}")
+
     env = make_env(env_id, seed=p["seed"])
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dev_str = f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"
     print(f"[Setup] Env: {env_id} | Device: {dev_str}")
 
-    logger = Logger(env_id=env_id, results_root=paths["results_dir"])
     start_time = time.time()
 
-    offline = OfflineDataset(env_id, env=env, num_expert=p["num_expert"], seed=p.get("seed", None))
+    offline = OfflineDataset(env_id, env=env, num_expert=p["num_expert"], seed=policy_seed,
+                             expert_dir=paths["expert_dir"])
+    if not offline.selected_episode_ids:
+        raise ValueError("No expert trajectories found")
+    # OfflineDataset has already narrowed its arrays to the selected training
+    # episodes. Identify the complete evaluation archive before pretraining.
+    expert_sha256 = expert_digest(load_expert_arrays(offline.traj_path))
+    logger = Logger(env_id=env_id, results_root=paths["results_dir"])
+    print(f"[Run] {logger.run_dir}")
     action_dim = offline.action_dim
 
     # policy obs flatten keys (for dict-obs env)
@@ -1160,7 +1108,8 @@ def main():
         pretrained_dir=paths["pretrained_dir"],
         policy_cfg=p,
     )
-    existing_policy_ckpt = next((path for path in policy_ckpt_candidates if os.path.exists(path)), None)
+    existing_policy_ckpt = next((path for path in policy_ckpt_candidates if os.path.isfile(path)), None)
+    fingerprint = policy_fingerprint(env_id, p, offline)
     if existing_policy_ckpt is not None:
         if getattr(offline, "states_dict", None) is not None:
             obs_arr = np.concatenate([offline.states_dict[k] for k in policy_obs_keys], axis=-1)
@@ -1179,19 +1128,13 @@ def main():
             action_dim=action_dim,
             backend=policy_backend,
             device=device,
-            horizon=int(p["pred_horizon"]),
-            n_obs_steps=int(p["obs_horizon"]),
-            n_action_steps=int(p["pred_horizon"]),
-            num_train_timesteps=int(p["timesteps"]),
-            num_inference_steps=int(p["ddim_steps"]),
-            obs_as_local_cond=False,
-            obs_as_global_cond=True,
-            pred_action_steps_only=True,
+            cfg=cfg,
         )
 
         missing, unexpected = load_dp_with_normalizer_preload(
             dp_model=model,
             ckpt_path=existing_policy_ckpt,
+            expected_fingerprint=fingerprint,
             offline=offline,
             policy_obs_keys=policy_obs_keys,
             device=device,
@@ -1199,31 +1142,35 @@ def main():
             max_samples=dp_norm_max,
         )
         print(f"[Policy] Loaded pretrained {policy_backend} policy from {existing_policy_ckpt}")
-        if missing:
-            print(f"[Policy] Missing keys: {len(missing)} (ok if buffers): {missing[:10]} ...")
-        if unexpected:
-            # after preload, unexpected should NOT include normalizer.params_dict.*
-            print(f"[Policy] Unexpected keys: {len(unexpected)} (ok): {unexpected[:10]} ...")
+        if missing or unexpected:
+            raise RuntimeError(f"Incompatible policy cache: missing={missing}, unexpected={unexpected}")
         model.eval()
     else:
         print(f"[Policy] No pretrained {policy_backend} policy found. Start pretraining...")
-        model = train_diffusion_policy(env, cfg, device=device)
-        torch.save(model.state_dict(), policy_ckpt)
+        model = train_diffusion_policy(env, cfg, device=device, offline=offline)
+        state = model.state_dict()
+        state._metadata[""]["lfirl_fingerprint"] = fingerprint
+        torch.save(state, policy_ckpt + ".partial")
+        os.replace(policy_ckpt + ".partial", policy_ckpt)
         print(f"[Policy] Saved pretrained {policy_backend} policy to {policy_ckpt}")
         model.eval()
 
-    policy_eval = evaluate_policy_receding(
-        model=model,
-        env=env,
-        episodes=p["eval_episodes"],
-        obs_horizon=p["obs_horizon"],
-        pred_horizon=p["pred_horizon"],
-        action_horizon=p["action_horizon"],
-        device=device,
-        base_seed=p["seed"],
-    )
-    print(f"[Eval] Diffusion Policy metric={policy_eval:.3f}")
+    if int(p.get("eval_episodes", 0)) > 0:
+        policy_eval = evaluate_policy_receding(
+            model=model,
+            env=env,
+            episodes=p["eval_episodes"],
+            obs_horizon=p["obs_horizon"],
+            pred_horizon=p["pred_horizon"],
+            action_horizon=p["action_horizon"],
+            device=device,
+            base_seed=p["seed"],
+        )
+        print(f"[Eval] Diffusion Policy metric={policy_eval:.3f}")
 
+    # A cached versus freshly trained diffusion policy must not change IRL initialization.
+    seed_everything(irl_seed)
+    model.eval().requires_grad_(False)
     q_hat = QNetwork.build_q_from_cfg_with_env(
         cfg=q_cfg,
         env=env,
@@ -1264,6 +1211,8 @@ def main():
         mean_d, std_d = compute_obs_stats_dict(offline.states_dict, indices=offline.train_indices)
         mean_d = {k: v.to(device) for k, v in mean_d.items()}
         std_d = {k: v.to(device) for k, v in std_d.items()}
+        obs_stats = dict(mean_dict={k: v.cpu() for k, v in mean_d.items()},
+                         std_dict={k: v.cpu() for k, v in std_d.items()})
         q_hat.set_obs_normalizer(mean_dict=mean_d, std_dict=std_d)
         b_net.set_obs_normalizer(mean_dict=mean_d, std_dict=std_d)
         v_net.set_obs_normalizer(mean_dict=mean_d, std_dict=std_d)
@@ -1272,6 +1221,7 @@ def main():
     else:
         mean, std = compute_obs_stats_flat(offline.states, indices=offline.train_indices)
         mean, std = mean.to(device), std.to(device)
+        obs_stats = dict(mean=mean.cpu(), std=std.cpu())
         q_hat.set_obs_normalizer(mean=mean, std=std)
         b_net.set_obs_normalizer(mean=mean, std=std)
         v_net.set_obs_normalizer(mean=mean, std=std)
@@ -1287,376 +1237,157 @@ def main():
     r_lr = float(r_cfg.get("lr", 1e-4))
     r_wd = float(r_cfg.get("weight_decay", 0.0))
 
-    q_optim = torch.optim.AdamW(q_hat.parameters(), lr=q_lr, weight_decay=q_wd)
-    b_optim = torch.optim.AdamW(b_net.parameters(), lr=b_lr, weight_decay=b_wd)
-    v_optim = torch.optim.AdamW(v_net.parameters(), lr=v_lr, weight_decay=v_wd)
-    r_optim = torch.optim.AdamW(r_net.parameters(), lr=r_lr, weight_decay=r_wd)
+    fused = device.type == "cuda"
+    graphs = fused and bool(irl_cfg.get("cuda_graphs", False))
+    print(f"[Opt] CUDA graphs: {graphs}")
+    q_optim = torch.optim.AdamW(q_hat.parameters(), lr=q_lr, weight_decay=q_wd, fused=fused, capturable=graphs)
+    b_optim = torch.optim.AdamW(b_net.parameters(), lr=b_lr, weight_decay=b_wd, fused=fused, capturable=graphs)
+    v_optim = torch.optim.AdamW(v_net.parameters(), lr=v_lr, weight_decay=v_wd, fused=fused, capturable=graphs)
+    r_optim = torch.optim.AdamW(r_net.parameters(), lr=r_lr, weight_decay=r_wd, fused=fused, capturable=graphs)
     print("[Opt] Optimizers ready (Qhat/b/V/R).")
 
-    qhat_targ = QNetwork.build_q_from_cfg_with_env(q_cfg, env, p["obs_horizon"], device=device, warmup_forward=True)
-    b_targ = VNetwork.build_v_from_cfg_with_env(b_cfg, env, p["obs_horizon"], device=device, warmup_forward=True)
-    v_targ = VNetwork.build_v_from_cfg_with_env(v_cfg, env, p["obs_horizon"], device=device, warmup_forward=True)
+    # Use one contiguous buffer and disjoint index ranges for DE and DS.
+    # A frozen network retains its observation statistics, unlike copying only state_dict().
+    expert = expert_source(offline)
+    n_expert = len(expert["actions"])
+    if ref_enabled:
+        source = combine(expert, ref)
+    else:
+        source = expert
+        print("[Reference] Expert-only training sources")
+    data = TransitionBuffer(source, int(p["obs_horizon"]), device)
+    n_total = len(data.actions)
+    use_scaling = bool(irl_cfg.get("normalize_actions", False))
+    center = torch.zeros(action_dim, device=device)
+    scale = torch.ones(action_dim, device=device)
+    if use_scaling:
+        if not (np.isfinite(action_low).all() and np.isfinite(action_high).all() and (action_high > action_low).all()):
+            raise ValueError("Action normalization requires finite, non-degenerate bounds")
+        center = torch.as_tensor((action_high + action_low) / 2, device=device)
+        scale = torch.as_tensor((action_high - action_low) / 2, device=device)
+        action_low, action_high = -np.ones_like(action_low), np.ones_like(action_high)
+        v_cfg = dict(v_cfg, loss=dict(v_cfg["loss"], action_low=-1., action_high=1.))
+    metadata = dict(env_id=env_id, policy_seed=policy_seed, irl_seed=irl_seed,
+                    expert_archive=os.path.basename(offline.traj_path), expert_ids=list(map(int, offline.selected_episode_ids)),
+                    expert_sha256=expert_sha256,
+                    policy_checkpoint=os.path.basename(existing_policy_ckpt or policy_ckpt), expert_steps=n_expert,
+                    reference_policy="uniform" if ref_enabled else "expert_only",
+                    reference_seed=ref_seed if ref_enabled else None,
+                    reference_archive=os.path.basename(ref_path) if ref_enabled else None,
+                    reference_episodes=ref_count if ref_enabled else 0, reference_steps=n_total - n_expert,
+                    normalize_actions=use_scaling, torch_version=str(torch.__version__),
+                    numpy_version=np.__version__, gymnasium_version=gym.__version__)
 
-    qhat_targ.load_state_dict(q_hat.state_dict(), strict=True)
-    b_targ.load_state_dict(b_net.state_dict(), strict=True)
-    v_targ.load_state_dict(v_net.state_dict(), strict=True)
+    v_start = n_expert if ref_enabled else 0
+    stages = [
+        ("Q", qhat_passes, 0, n_expert, q_hat),
+        ("V_init", initial_v_passes, v_start, n_total, v_net),
+        ("b", effective_b_passes, 0, n_total, b_net),
+        ("V_calibrated", calibrated_v_passes, v_start, n_total, v_net),
+        ("R", r_passes, 0, n_total, r_net),
+    ]
+    if any(count < 0 for _, count, *_ in stages) or batch_size <= 0 or r_passes == 0:
+        raise ValueError("Use nonnegative passes, at least one reward pass, and positive batch_size")
+    r_rms = DeviceMoments(device) if graphs else RunningMeanStd()
+    action_low = torch.as_tensor(action_low, device=device, dtype=torch.float32)
+    action_high = torch.as_tensor(action_high, device=device, dtype=torch.float32)
+    q_plain = QHatOnlyWrapper(q_hat)
+    q_full = QFullWrapper(q_hat, b_net) if b_is_calibrated else q_plain
+    losses = dict.fromkeys(("Q", "V", "b", "R"), float("nan"))
+    updates = 0
+    for stage, passes, start, stop, active in stages:
+        if not passes:
+            continue
+        print(f"[Stage] {stage}: {passes} passes, {stop-start} steps per pass")
+        for net in (q_hat, b_net, v_net, r_net):
+            net.train(net is active).requires_grad_(net is active)
+        fold_actions = None
+        if stage == "R" and "expert_residual_gain" in r_cfg:
+            expert_obs = (data.obs[:n_expert] if torch.is_tensor(data.obs)
+                          else {k: v[:n_expert] for k, v in data.obs.items()})
+            fold_actions = _condition_reward_actions(
+                r_net, expert_obs, (data.actions[:n_expert] - center) / scale,
+                float(r_cfg["expert_residual_gain"]))
+        # Average the upstream weights used by the next stage. Copy into the
+        # existing module so normalization and all non-parameter state survive.
+        params = [p.detach() for p in active.parameters()]
+        ema = [p.clone() for p in params] if ema_tau < 1 and stage != "R" else None
 
-    r_rms = RunningMeanStd()
+        def update_batch(ids):
+            obs, nxt, raw, done, chunk = data.batch(ids, int(p["pred_horizon"]) if stage == "Q" else 0)
+            act = (raw - center) / scale
+            if stage == "Q":
+                loss = train_qhat_LFIRL_step(
+                    q_hat=q_hat, q_optim=q_optim, dp_model=model, obs=obs, action=act,
+                    action_seq=chunk, action_scale=scale, action_center=center,
+                    device=device, policy_obs_keys=policy_obs_keys,
+                    q_loss_cfg=q_loss_cfg, action_low=action_low, action_high=action_high)
+            elif stage == "b":
+                loss = train_b_offset_step(
+                    q_hat=q_hat, v_net=v_net, b_net=b_net, b_optim=b_optim,
+                    obs=obs, action=act, next_obs=nxt, done_t=done, gamma=gamma,
+                    device=device, action_dim=action_dim, action_low=action_low,
+                    action_high=action_high, cfg=b_cfg, static_anchors=graphs)
+            elif stage.startswith("V"):
+                loss = train_v_function_step(
+                    v_net=v_net, v_optim=v_optim, q_full=q_plain if stage == "V_init" else q_full,
+                    obs=obs, action=act, cfg=v_cfg)
+            else:
+                loss, _ = train_reward_function_step(
+                    r_net=r_net, r_optim=r_optim, q_targ=q_full, v_targ=v_net, obs=obs, action=act,
+                    next_obs=nxt, done_t=done, gamma=gamma, r_loss_cfg=r_loss_cfg, r_rms=r_rms)
+            if ema is not None:
+                torch._foreach_lerp_(ema, params, ema_tau)
+            return loss
 
-    To = int(p["obs_horizon"])
-    states_src = offline.states_dict if getattr(offline, "states_dict", None) is not None else offline.states
-    actions = offline.actions
-    terminals = getattr(offline, "terminals", None)
-    timeouts = getattr(offline, "timeouts", None)
-    dones = getattr(offline, "dones", None)
-
-    traj_slices = get_traj_slices_prefer_offline(offline)
-    num_traj = len(traj_slices)
-
-    offline_source = dict(
-        name="offline_expert",
-        states_src=states_src,
-        actions=actions,
-        terminals=terminals,
-        timeouts=timeouts,
-        dones=dones,
-        traj_slices=traj_slices,
-    )
-
-    offline_steps_per_pass = _count_transitions_from_slices(traj_slices)
-    print(f"[Offline] Num trajectories: {num_traj} | Total env steps (per pass): {offline_steps_per_pass}")
-    if offline_steps_per_pass <= 0:
-        raise RuntimeError("No transitions in offline dataset (offline_steps_per_pass == 0).")
-
-    if use_online_vr:
-        print("[LFIRL] online.enabled is ignored: the PDF pipeline trains V/b/R on the expert buffer only.")
-
-    v_source = offline_source
-    r_source = offline_source
-
-    v_steps_per_pass = _count_transitions_from_slices(v_source["traj_slices"])
-    r_steps_per_pass = _count_transitions_from_slices(r_source["traj_slices"])
-
-    if (qhat_passes + initial_v_passes + effective_b_passes + calibrated_v_passes + r_passes) <= 0:
-        raise RuntimeError("Total passes must be > 0.")
-    if (initial_v_passes > 0 or calibrated_v_passes > 0) and v_steps_per_pass <= 0:
-        raise RuntimeError("No transitions available for Stage2-V.")
-    if r_passes > 0 and r_steps_per_pass <= 0:
-        raise RuntimeError("No transitions available for Stage3-R.")
-
-    total_batches = (
-        qhat_passes * _count_batches(offline_steps_per_pass, batch_size)
-        + initial_v_passes * _count_batches(v_steps_per_pass, batch_size)
-        + effective_b_passes * _count_batches(offline_steps_per_pass, batch_size)
-        + calibrated_v_passes * _count_batches(v_steps_per_pass, batch_size)
-        + r_passes * _count_batches(r_steps_per_pass, batch_size)
-    )
-    if total_batches <= 0:
-        raise RuntimeError("Total batches must be > 0.")
-
-    num_logs = min(1000, total_batches)
-    num_logs = max(num_logs, 1)
-    checkpoints = [int((total_batches * k + num_logs - 1) // num_logs) for k in range(1, num_logs + 1)]
-    cp_idx = 0
-    flush_id = 0
-
-    pbar = tqdm(total=num_logs, desc=f"Train@{env_id}", unit="log", dynamic_ncols=True)
-
-    env_steps_so_far = 0
-    last_q, last_b, last_v, last_r = float("nan"), float("nan"), float("nan"), float("nan")
-
-    def iter_transitions(source: Dict[str, Any]):
-        source_states = source["states_src"]
-        source_actions = source["actions"]
-        source_traj_slices = source["traj_slices"]
-        source_terminals = source.get("terminals", None)
-        source_timeouts = source.get("timeouts", None)
-        source_dones = source.get("dones", None)
-
-        for (start, end_exclusive) in source_traj_slices:
-            for t in range(start, end_exclusive - 1):
-                obs_t = windowize_obs(source_states, t, start_idx=start, To=To, device=device)
-                obs_tp1 = windowize_obs(source_states, t + 1, start_idx=start, To=To, device=device)
-                a_t = make_action_tensor(source_actions[t], action_dim=action_dim, device=device)
-
-                if (source_terminals is not None) or (source_timeouts is not None):
-                    term = bool(source_terminals[t]) if source_terminals is not None else False
-                    tout = bool(source_timeouts[t]) if source_timeouts is not None else False
-                    done_t = term or tout
-                elif source_dones is not None:
-                    done_t = bool(source_dones[t])
-                else:
-                    done_t = (t == end_exclusive - 2)
-
-                yield obs_t, obs_tp1, a_t, done_t
-
-    def flush_stage_batch(stage: str, obs_batch, obs_next_batch, act_batch, done_batch):
-        nonlocal env_steps_so_far, last_q, last_b, last_v, last_r, flush_id, cp_idx
-
-        if len(act_batch) == 0:
-            return
-
-        obs_b = _collate_obs_list(obs_batch)
-        obs_next_b = _collate_obs_list(obs_next_batch)
-
-        first_a = act_batch[0]
-        if first_a.dim() == 2 and first_a.size(0) == 1:
-            act_b = torch.cat(act_batch, dim=0)
-        elif first_a.dim() == 1:
-            act_b = torch.stack(act_batch, dim=0)
-        else:
-            act_b = torch.stack([a.view(-1) for a in act_batch], dim=0)
-        act_b = act_b.to(device=device)
-
-        done_b = torch.tensor(done_batch, dtype=torch.float32, device=device).view(-1)
-
-        if stage == "QHAT":
-            last_q = train_qhat_LFIRL_step(
-                q_hat=q_hat,
-                q_optim=q_optim,
-                dp_model=model,
-                obs=obs_b,
-                action=act_b,
-                device=device,
-                policy_obs_keys=policy_obs_keys,
-                q_loss_cfg=q_loss_cfg,
-                action_low=action_low,
-                action_high=action_high,
-            )
-            soft_update(qhat_targ, q_hat, tau=ema_tau)
-
-        elif stage == "B":
-            # freeze Qhat and the initial V for offset calibration.
-            q_hat.eval()
-            v_net.eval()
-            for p_ in q_hat.parameters():
-                p_.requires_grad_(False)
-            for p_ in v_net.parameters():
-                p_.requires_grad_(False)
-
-            last_b = train_b_offset_step(
-                q_hat=q_hat,
-                v_net=v_net,
-                b_net=b_net,
-                b_optim=b_optim,
-                obs=obs_b,
-                action=act_b,
-                next_obs=obs_next_b,
-                done_t=done_b,
-                gamma=gamma,
-                device=device,
-                action_dim=action_dim,
-                action_low=action_low,
-                action_high=action_high,
-                cfg=b_cfg,
-            )
-            soft_update(b_targ, b_net, tau=ema_tau)
-
-        elif stage == "V_INIT":
-            # Eq. (10): fit initial V from frozen uncalibrated Qhat.
-            q_hat.eval()
-            for p_ in q_hat.parameters():
-                p_.requires_grad_(False)
-            for p_ in v_net.parameters():
-                p_.requires_grad_(True)
-
-            q_view = QHatOnlyWrapper(q_hat)
-            last_v = train_v_function_step(
-                v_net=v_net,
-                v_optim=v_optim,
-                q_full=q_view,
-                obs=obs_b,
-                action=act_b,
-                cfg=v_cfg,
-            )
-            soft_update(v_targ, v_net, tau=ema_tau)
-
-        elif stage == "V_CALIBRATED":
-            # Eq. (12): refit V after adding the learned state-dependent offset.
-            q_hat.eval()
-            b_net.eval()
-            for p_ in q_hat.parameters():
-                p_.requires_grad_(False)
-            for p_ in b_net.parameters():
-                p_.requires_grad_(False)
-            for p_ in v_net.parameters():
-                p_.requires_grad_(True)
-
-            q_full = QFullWrapper(q_hat, b_net) if b_is_calibrated else QHatOnlyWrapper(q_hat)
-            last_v = train_v_function_step(
-                v_net=v_net,
-                v_optim=v_optim,
-                q_full=q_full,
-                obs=obs_b,
-                action=act_b,
-                cfg=v_cfg,
-            )
-            soft_update(v_targ, v_net, tau=ema_tau)
-
-        elif stage == "R":
-            # use EMA targets: qhat_targ + b_targ, and v_targ
-            q_full_targ = QFullWrapper(qhat_targ, b_targ) if b_is_calibrated else QHatOnlyWrapper(qhat_targ)
-            train_rloss, _ = train_reward_function_step(
-                r_net=r_net,
-                r_optim=r_optim,
-                q_targ=q_full_targ,
-                v_targ=v_targ,
-                obs=obs_b,
-                action=act_b,
-                next_obs=obs_next_b,
-                done_t=done_b,
-                gamma=gamma,
-                r_loss_cfg=r_loss_cfg,
-                r_rms=r_rms,
-            )
-            last_r = train_rloss
-
-        else:
-            raise ValueError(f"Unknown stage: {stage}")
-
-        env_steps_so_far += len(act_batch)
-        flush_id += 1
-
-        while cp_idx < num_logs and flush_id >= checkpoints[cp_idx]:
-            logger.log(env_steps_so_far, last_q, last_v, last_r)
-            pbar.set_postfix(
-                env_steps=env_steps_so_far,
-                qhat=(f"{last_q:.4f}" if last_q == last_q else "nan"),
-                b=(f"{last_b:.4f}" if last_b == last_b else "nan"),
-                v=(f"{last_v:.4f}" if last_v == last_v else "nan"),
-                r=(f"{last_r:.4f}" if last_r == last_r else "nan"),
-            )
-            pbar.update(1)
-            cp_idx += 1
-
-        obs_batch.clear()
-        obs_next_batch.clear()
-        act_batch.clear()
-        done_batch.clear()
-
-    if qhat_passes > 0:
-        pbar.set_description(f"Train-Qhat@{env_id}")
-        print(f"[Stage1-Qhat] Passes: {qhat_passes} | Source: {offline_source['name']}")
-        for ep in range(qhat_passes):
-            obs_batch, obs_next_batch, act_batch, done_batch = [], [], [], []
-            for obs_t, obs_tp1, a_t, done_t in iter_transitions(offline_source):
-                obs_batch.append(obs_t)
-                obs_next_batch.append(obs_tp1)
-                act_batch.append(a_t)
-                done_batch.append(done_t)
-                if len(act_batch) >= batch_size:
-                    flush_stage_batch("QHAT", obs_batch, obs_next_batch, act_batch, done_batch)
-            flush_stage_batch("QHAT", obs_batch, obs_next_batch, act_batch, done_batch)
-
-    if initial_v_passes > 0:
-        pbar.set_description(f"Train-Vinit@{env_id}")
-        print(f"[Stage1-Vinit] Passes: {initial_v_passes} | Source: {v_source['name']}")
-        for ep in range(initial_v_passes):
-            obs_batch, obs_next_batch, act_batch, done_batch = [], [], [], []
-            for obs_t, obs_tp1, a_t, done_t in iter_transitions(v_source):
-                obs_batch.append(obs_t)
-                obs_next_batch.append(obs_tp1)
-                act_batch.append(a_t)
-                done_batch.append(done_t)
-                if len(act_batch) >= batch_size:
-                    flush_stage_batch("V_INIT", obs_batch, obs_next_batch, act_batch, done_batch)
-            flush_stage_batch("V_INIT", obs_batch, obs_next_batch, act_batch, done_batch)
-
-    if effective_b_passes > 0:
-        pbar.set_description(f"Train-b@{env_id}")
-        print(f"[Stage2-b] Passes: {effective_b_passes} | Source: {offline_source['name']}")
-        for ep in range(effective_b_passes):
-            obs_batch, obs_next_batch, act_batch, done_batch = [], [], [], []
-            for obs_t, obs_tp1, a_t, done_t in iter_transitions(offline_source):
-                obs_batch.append(obs_t)
-                obs_next_batch.append(obs_tp1)
-                act_batch.append(a_t)
-                done_batch.append(done_t)
-                if len(act_batch) >= batch_size:
-                    flush_stage_batch("B", obs_batch, obs_next_batch, act_batch, done_batch)
-            flush_stage_batch("B", obs_batch, obs_next_batch, act_batch, done_batch)
-    elif skip_b_training_for_flow_matching:
-        print("[Stage2-b] Skipped for Flow Matching ablation.")
-
-    if calibrated_v_passes > 0:
-        pbar.set_description(f"Train-Vcal@{env_id}")
-        print(f"[Stage2-Vcal] Passes: {calibrated_v_passes} | Source: {v_source['name']}")
-        for ep in range(calibrated_v_passes):
-            obs_batch, obs_next_batch, act_batch, done_batch = [], [], [], []
-            for obs_t, obs_tp1, a_t, done_t in iter_transitions(v_source):
-                obs_batch.append(obs_t)
-                obs_next_batch.append(obs_tp1)
-                act_batch.append(a_t)
-                done_batch.append(done_t)
-                if len(act_batch) >= batch_size:
-                    flush_stage_batch("V_CALIBRATED", obs_batch, obs_next_batch, act_batch, done_batch)
-            flush_stage_batch("V_CALIBRATED", obs_batch, obs_next_batch, act_batch, done_batch)
-
-    # Use the finalized frozen stage outputs for Bellman reward regression.
-    if r_passes > 0:
-        qhat_targ.load_state_dict(q_hat.state_dict(), strict=True)
-        b_targ.load_state_dict(b_net.state_dict(), strict=True)
-        v_targ.load_state_dict(v_net.state_dict(), strict=True)
-
-    if r_passes > 0:
-        pbar.set_description(f"Train-R@{env_id}")
-        print(f"[Stage3-R] Passes: {r_passes} | Source: {r_source['name']}")
-        for ep in range(r_passes):
-            obs_batch, obs_next_batch, act_batch, done_batch = [], [], [], []
-            for obs_t, obs_tp1, a_t, done_t in iter_transitions(r_source):
-                obs_batch.append(obs_t)
-                obs_next_batch.append(obs_tp1)
-                act_batch.append(a_t)
-                done_batch.append(done_t)
-                if len(act_batch) >= batch_size:
-                    flush_stage_batch("R", obs_batch, obs_next_batch, act_batch, done_batch)
-            flush_stage_batch("R", obs_batch, obs_next_batch, act_batch, done_batch)
-
-    while cp_idx < num_logs:
-        logger.log(env_steps_so_far, last_q, last_v, last_r)
-        pbar.update(1)
-        cp_idx += 1
-    pbar.close()
+        update = CudaStep(update_batch, batch_size, device) if graphs else update_batch
+        for epoch in tqdm(range(passes), desc=stage, mininterval=5, disable=passes < 2):
+            permutation = torch.randperm(stop - start, device=device) + start
+            total_loss = torch.zeros((), dtype=torch.float64, device=device)
+            for ids in permutation.split(batch_size):
+                total_loss.add_(update(ids).double(), alpha=len(ids))
+                updates += len(ids)
+            mean_loss = total_loss.item() / (stop - start)
+            if not math.isfinite(mean_loss):
+                raise FloatingPointError(f"Non-finite {stage} loss at pass {epoch+1}")
+            losses[stage[0]] = mean_loss
+            logger.log(updates, losses["Q"], losses["V"], losses["R"])
+        del update
+        if fold_actions is not None:
+            fold_actions()
+            print("[R] Expert action residual transform folded and verified.")
+        if ema is not None:
+            for param, average in zip(params, ema):
+                param.copy_(average)
+            if stage == "V_init":
+                # Refit from the frozen initial estimate with fresh moments.
+                v_optim.state.clear()
+        print(f"[Stage] {stage} final loss: {losses[stage[0]]:.6g}")
 
     elapsed = time.time() - start_time
+    action_stats = dict(center=center.cpu(), scale=scale.cpu()) if use_scaling else None
+    logger.save_models(q_net=q_hat, v_net=v_net, b_net=b_net, r_net=r_net,
+                       obs_stats=obs_stats, action_stats=action_stats, config=cfg, training=metadata)
     logger.finalize(elapsed)
-
-    # Save models safely (don't assume Logger accepts b_net)
-    try:
-        logger.save_models(q_net=q_hat, v_net=v_net, r_net=r_net)
-    except Exception:
-        pass
-
-    # Always save b_net separately
-    b_path = os.path.join(paths["results_dir"], f"{sanitize_env_id(env_id)}_b_net.pt")
-    torch.save(b_net.state_dict(), b_path)
-    print(f"[Save] b_net -> {b_path}")
-
-    eval_mean = evaluate_reward_via_sac(
-        env_id=env_id,
-        make_env_fn=make_env,
-        reward_net=r_net,
-        total_timesteps=250_000,
-        eval_episodes=100,
-        seed=p["seed"],
-        device="cuda" if torch.cuda.is_available() else "cpu",
-        sb3_kwargs=dict(batch_size=256, learning_rate=3e-4),
-    )
-    print("[SAC-Eval] mean return on ORIGINAL env =", eval_mean)
-    logger.log_reward(eval_mean)
-
-    print(f"[Done] Total transitions per pass = {offline_steps_per_pass}")
-    print(
-        f"[Done] Passes: Qhat={qhat_passes}, Vinit={initial_v_passes}, "
-        f"b={effective_b_passes}, Vcal={calibrated_v_passes}, R={r_passes}"
-    )
-    print(f"[Done] Total transition updates (all stages) = {env_steps_so_far}")
-    print(f"[Done] Total wall-clock time: {elapsed:.2f}s")
+    env.close()
+    print(f"[Done] Reward: {os.path.join(logger.run_dir, 'r_net.pt')} ({elapsed:.2f}s)")
+    if args.sac or cfg.get("evaluate_sac", "pusht" not in env_id.lower() and "adroithandpen" not in env_id.lower()):
+        from utils.evaluation import evaluate_reward_via_sac
+        if use_scaling:
+            def scale_sac_action(module, inputs):
+                state, action = inputs
+                return state, (action - center) / scale
+            r_net.register_forward_pre_hook(scale_sac_action)
+        value = evaluate_reward_via_sac(
+            env_id=env_id, make_env_fn=make_env, reward_net=r_net, total_timesteps=250_000,
+            eval_episodes=100, seed=irl_seed, device=device.type,
+            sb3_kwargs=dict(batch_size=256, learning_rate=3e-4))
+        logger.log_reward(value)
+    if env_id in ("gym_pusht/PushT-v0", "AdroitHandPen-v1"):
+        from evaluate import main as evaluate_reward
+        evaluate_reward(["--reward_path", os.path.join(logger.run_dir, "r_net.pt"),
+                         "--seed", "52", "--num_traj", "200"])
 
 
 if __name__ == "__main__":
     main()
-
-
-
-

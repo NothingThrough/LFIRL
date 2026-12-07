@@ -1150,7 +1150,10 @@ class DiffusionUnetLowdimPolicy(BaseLowdimPolicy):
 
         loss_mask = ~condition_mask
 
-        noisy_trajectory[condition_mask] = trajectory[condition_mask]
+        # In action-only mode the mask is empty. Boolean indexing would
+        # otherwise synchronize with the host and break CUDA graph capture.
+        if not self.pred_action_steps_only:
+            noisy_trajectory[condition_mask] = trajectory[condition_mask]
         pred = self.model(noisy_trajectory, timesteps, local_cond=local_cond, global_cond=global_cond)
 
         pred_type = self.noise_scheduler.config.prediction_type
@@ -1379,7 +1382,8 @@ class DiffusionPolicyTimeseries(DiffusionUnetLowdimPolicy):
         action_seq: Tensor,
         t_eval: Optional[int] = None,
         n_noise: int = 1,
-    ) -> Tensor:
+        return_noisy_action: bool = False,
+    ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
         """
         Compute ∇_a log π(a|obs) at the first action in the sequence (env space).
 
@@ -1387,7 +1391,11 @@ class DiffusionPolicyTimeseries(DiffusionUnetLowdimPolicy):
         action_seq: Tensor[B, n_action_steps, Da] in env action space
         t_eval: fixed diffusion timestep if not None; else sampled uniformly
         n_noise: # Monte-Carlo samples over noise
+        return_noisy_action: return the score wrt a^k and that exact noisy
+            action in environment coordinates, as paired in Eq. (8).
         """
+        if return_noisy_action and n_noise != 1:
+            raise ValueError("Each noisy action must be paired with its own score")
         if not (self.obs_as_global_cond and self.pred_action_steps_only and not self.obs_as_local_cond):
             raise RuntimeError(
                 "score_first_action assumes obs_as_global_cond=True, "
@@ -1458,6 +1466,9 @@ class DiffusionPolicyTimeseries(DiffusionUnetLowdimPolicy):
                 dtype=score_x0.dtype,
                 action_dim=self.action_dim,
             )
+            if return_noisy_action:
+                noisy_action = self._unnormalize_action(x_t)
+                return (score_xt * scale)[:, 0, :], noisy_action[:, 0, :]
             score_env = score_x0 * scale
 
             grad_accum += score_env[:, 0, :]

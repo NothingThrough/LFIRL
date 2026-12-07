@@ -12,7 +12,7 @@ kitchen:
 policy:
   batch_size: 256
   lr: 1.0e-4
-  epochs: 200
+  epochs: 20
   eval_interval: 20
   timesteps: 100
   ddim_steps: 20
@@ -145,10 +145,10 @@ irl:
   batch_size: 256
   ema_tau: 0.005
   enable_b_training_for_flow_matching: true
-  qhat_passes: 40
-  b_passes: 40
-  v_passes: 100
-  r_passes: 100
+  qhat_passes: 8
+  b_passes: 8
+  v_passes: 20
+  r_passes: 20
   dp_norm_mode: gaussian
   dp_norm_max_samples: 200000
 

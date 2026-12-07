@@ -11,7 +11,7 @@ class SequenceDataset(torch.utils.data.Dataset):
     Create sliding windows over transitions **without crossing episode boundaries**.
       - flat: states [N, S]            -> obs_seq: Tensor [To, S]
       - dict: states_dict {k: [N, Sk]} -> obs_seq: Dict[str, Tensor [To, Sk]]
-    Target: action sequence [Tp, A] (indices t+1 .. t+Tp)
+    Target: actions[t:t+Tp]. The final observation is s_t, paired with a_t.
     """
 
     def __init__(self,
@@ -24,6 +24,11 @@ class SequenceDataset(torch.utils.data.Dataset):
                  states_dict: Optional[Dict[str, Array]] = None):
         assert (states is not None) or (states_dict is not None), \
             "Provide either `states` (flat) or `states_dict` (dict of arrays)."
+        if obs_horizon < 1 or pred_horizon < 1:
+            raise ValueError("Observation and prediction horizons must be positive.")
+        observations = states_dict.values() if states_dict is not None else (states,)
+        if len(actions) != len(dones) or any(len(x) != len(dones) for x in observations):
+            raise ValueError("Observations, actions and dones must have the same transition count.")
 
         self.is_dict = states_dict is not None
         self.states = states
@@ -48,7 +53,7 @@ class SequenceDataset(torch.utils.data.Dataset):
         self.samples: List[Tuple[int, int, int]] = []
         for (s, e) in self.ranges:
             t_min = s + (self.To - 1)
-            t_max = e - self.Tp
+            t_max = e - self.Tp + 1
             if t_max >= t_min:
                 self.samples.extend([(t, s, e) for t in range(t_min, t_max + 1)])
 
@@ -76,10 +81,8 @@ class SequenceDataset(torch.utils.data.Dataset):
         return out
 
     def __getitem__(self, idx):
-        t, s, e = self.samples[idx]
-        act_start = t + 1
-        act_end = t + self.Tp
-        act_seq = self.actions[act_start:act_end + 1]  # [Tp, A]
+        t, _, _ = self.samples[idx]
+        act_seq = self.actions[t:t + self.Tp]  # [Tp, A]
         act_t = torch.tensor(act_seq, dtype=torch.float32)
 
         if self.is_dict:

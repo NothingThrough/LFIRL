@@ -1,89 +1,78 @@
 # LFIRL
 
-LFIRL is an offline inverse reinforcement learning pipeline built around a pretrained diffusion or flow-matching policy. The algorithm first prepares expert demonstrations, pretrains or loads the policy model, then learns the Q, V, calibrated value, and finally reward networks used by the LFIRL reward model.
+[Loop-Free Inverse Reinforcement Learning via Sequential Value Recovery with Q-Score Matching](https://arxiv.org/abs/2609.38955) · [PDF](https://arxiv.org/pdf/2609.38955)
 
-## Repository Layout
-
-```text
-.
-|-- train_lfirl.py                  # Main LFIRL training entry point
-|-- evaluate.py                     # Reward ranking evaluation
-|-- environment.yml                 # Conda environment specification
-|-- environments/                   # Per-environment YAML configs
-|-- datasets/                       # Offline dataset loading and sequence windows
-|-- models/                         # Diffusion policy, Q, V, and reward networks
-|-- policy_training/                # Diffusion/flow policy pretraining
-`-- utils/                          # Environment, logging, preprocessing, and evaluation helpers
-```
-
-Available configs:
-
-```text
-environments/AdroitHandPen-v1.yml
-environments/FrankaKitchen-v1.yml
-environments/PointMaze_Large-v3.yml
-environments/PointMaze_Medium-v3.yml
-environments/PointMaze_UMaze-v3.yml
-environments/PushT-v0.yml
-```
+LFIRL learns a reward function from expert demonstrations. It uses a diffusion or flow-matching policy to estimate relative action values, calibrates the value functions, and recovers the reward through Bellman consistency.
 
 ## Installation
 
-Create the conda environment:
+Run all commands from the repository root. The Conda environment targets Linux with Python 3.9.21 and PyTorch built for CUDA 12.8.
 
 ```bash
 conda env create -f environment.yml
 conda activate LFIRL
 ```
-
-The environment uses Python 3.9.21 and installs CUDA 12.8 PyTorch wheels through pip. It also includes conda packages commonly needed by `mujoco-py` on systems without sudo access, including `glew`, `glfw`, `mesalib`, `libosmesa`, and `patchelf`.
 
 ## Training
 
-Run LFIRL with one of the environment configs:
+Use `python train_lfirl.py --cfg environments/<config>.yml --seed 42` for every environment. The training flag `--seed` sets the random seed for **both policy training and reward recovery**, overriding `policy.seed` and `irl.seed` in the YAML file.
 
-```bash
-python train_lfirl.py --cfg environments/PointMaze_UMaze-v3.yml
-```
+| Environment | Training command |
+| --- | --- |
+| [PointMaze UMaze](environments/PointMaze_UMaze-v3.yml) | `python train_lfirl.py --cfg environments/PointMaze_UMaze-v3.yml --seed 42` |
+| [PointMaze Medium](environments/PointMaze_Medium-v3.yml) | `python train_lfirl.py --cfg environments/PointMaze_Medium-v3.yml --seed 42` |
+| [PointMaze Large](environments/PointMaze_Large-v3.yml) | `python train_lfirl.py --cfg environments/PointMaze_Large-v3.yml --seed 42` |
+| [Franka Kitchen](environments/FrankaKitchen-v1.yml) | `python train_lfirl.py --cfg environments/FrankaKitchen-v1.yml --seed 42` |
+| [Adroit Hand Pen](environments/AdroitHandPen-v1.yml) | `python train_lfirl.py --cfg environments/AdroitHandPen-v1.yml --seed 42` |
+| [Push-T](environments/PushT-v0.yml) | `python train_lfirl.py --cfg environments/PushT-v0.yml --seed 42` |
 
-Each config controls the environment id, policy pretraining settings, Q/b/V/reward network sizes, LFIRL stage passes, and output paths.
+The YAML file sets the dataset, model architecture, training schedule, and output directories. The script loads a compatible pretrained policy or trains and saves one if none exists. It then learns the reward and evaluates it automatically.
 
-By default, paths are relative to the project root:
+To train both stages with a different seed, replace `42` with the desired value. Use a separate `paths.pretrained_dir` for each policy seed to avoid loading an incompatible checkpoint.
 
-```text
-pretrained_policy/    # Cached pretrained diffusion or flow policy checkpoints
-expert_data/          # Materialized expert trajectory archives
-results/              # Logs and learned model checkpoints
-```
+To reuse the pretrained policy and expert subset selected by `policy.seed`, replace `--seed 42` with `--irl-seed 1042`. This changes the seed for reward recovery and any uniform reference rollouts.
 
-If a pretrained policy checkpoint already exists in `pretrained_policy/`, the training script loads it. Otherwise, it pretrains the policy from the expert data and saves the checkpoint before running the LFIRL stages.
+## Data and checkpoints
+
+The [dataset loader](datasets/dataset.py) downloads missing demonstrations from Minari or the [Diffusion Policy archive](https://diffusion-policy.cs.columbia.edu/data/training/pusht.zip) and caches them as NumPy archives. All default paths are relative to the repository root.
+
+| Directory | Contents |
+| --- | --- |
+| `expert_data/` | Expert demonstrations and any cached reference trajectories under `reference/` |
+| `pretrained_policy/` | Policy checkpoints named `<env_tag>_<backend>_policy.pt` |
+| `results/<env_tag>/<timestamp>/` | `q_net.pt`, `v_net.pt`, `b_net.pt`, `r_net.pt`, and `results.csv` |
+
+The script prints the run directory and the path to `r_net.pt`. Each of the four network checkpoints includes its configuration and preprocessing statistics. The final row of `results.csv` records the evaluation result.
 
 ## Evaluation
 
-After training, evaluate a learned reward network by ranking expert trajectories against poor generated trajectories:
+The table shows the training data and evaluation method for each supplied configuration. The reference counts refer to uniform random rollouts used during training.
+
+| Environment | Expert trajectories | Reference trajectories | Evaluation | Metric |
+| --- | ---: | ---: | --- | --- |
+| PointMaze (each layout) | 2,000 | 0 | Downstream SAC | Success rate |
+| Franka Kitchen | 19 | 0 | Downstream SAC | Mean final-step reward |
+| Adroit Hand Pen | 200 | 200 | Trajectory classification | Accuracy (%) |
+| Push-T | 200 | 200 | Trajectory classification | Accuracy (%) |
+
+**Downstream SAC** trains a policy with the learned reward for 250,000 steps and evaluates it in the original environment over 100 episodes.
+
+**Trajectory classification** pairs each expert trajectory with a replay from the same initial state, adding Gaussian noise to the expert actions. The evaluator ranks all trajectories by cumulative learned reward and labels the top half as expert.
+
+To repeat classification, use the `r_net.pt` path printed during training. Replace `RUN` with the timestamped run directory in this example.
 
 ```bash
-python evaluate.py \
-  --reward_path results/<env>/<run>/r_net.pt \
-  --cfg environments/PushT-v0.yml \
-  --num_traj 200 \
-  --device auto
+python evaluate.py --reward_path results/gym_pusht_PushT-v0/RUN/r_net.pt --seed 52 --num_traj 200
 ```
 
-## Data Notes
+In `evaluate.py`, `--seed` controls trajectory selection and action noise independently of the training seed. `--num_traj` counts pairs, so 200 selects 200 expert trajectories and 200 replays. Re-evaluation updates the accuracy row in the run's `results.csv`. For legacy checkpoints without observation statistics, the evaluator warns before scoring raw observations.
 
-The dataset loader materializes expert demonstrations into `expert_data/` as `.npz` archives. For supported Minari/D4RL-style environments, data is loaded through Minari. For PushT, the loader can download the Diffusion Policy PushT archive, extract it, and convert the zarr data into the same trajectory format.
+For Adroit Hand Pen, place the original [Minari](https://minari.farama.org/datasets/D4RL/pen/expert-v2/) `main_data.hdf5` in `expert_data/` before running training or evaluation. A matching `pen_eval52.npz` also works for the default 200 pairs at seed 52.
 
-Generated files under `expert_data/`, `pretrained_policy/`, and `results/` are runtime artifacts and do not need to be committed unless you intentionally want to share checkpoints or cached data.
+## Repository layout
 
-
-## Quick Start
-
-```bash
-conda env create -f environment.yml
-conda activate LFIRL
-python train_lfirl.py --cfg environments/PointMaze_UMaze-v3.yml
-python evaluate.py --reward_path results/PointMaze_UMaze-v3/r_net.pt --cfg environments/PointMaze_UMaze-v3.yml
-```
-
-Adjust the `--reward_path` to the actual checkpoint path printed or saved by your run.
+- [`environments/`](environments/) contains the task configurations.
+- [`datasets/`](datasets/) loads demonstrations and builds sequence windows.
+- [`models/`](models/) defines the policy, value, and reward networks.
+- [`policy_training/`](policy_training/) trains diffusion and flow-matching policies.
+- [`utils/`](utils/) provides environment wrappers, preprocessing, logging, and downstream evaluation.

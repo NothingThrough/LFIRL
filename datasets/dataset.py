@@ -5,7 +5,7 @@ import urllib.request
 from typing import Optional, List, Tuple, Dict, Any, Mapping
 
 import numpy as np
-import gymnasium as gym
+from utils.gym_compat import gym
 import torch
 
 from utils.utils import KITCHEN_MINARI_COMPLETE_V2_TASKS, make_env
@@ -22,7 +22,7 @@ def _project_root() -> str:
     datasets/dataset.py -> project root is one level up (../).
     Adjust if your repo layout differs.
     """
-    return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    return os.path.dirname(os.path.dirname(__file__)) or "."
 
 
 def _is_pusht_env(env_id: str) -> bool:
@@ -98,11 +98,12 @@ class OfflineDataset:
         env: Optional[gym.Env] = None,
         num_expert: Optional[int] = None,
         seed: Optional[int] = None,
+        expert_dir: Optional[str] = None,
     ):
         self.env_id = env_id
 
         # Put expert_data under project root (more robust than CWD)
-        self.expert_dir = os.path.join(_project_root(), "expert_data")
+        self.expert_dir = expert_dir or os.path.join(_project_root(), "expert_data")
         os.makedirs(self.expert_dir, exist_ok=True)
 
         self.num_expert = int(num_expert) if (num_expert is not None and num_expert > 0) else None
@@ -162,6 +163,8 @@ class OfflineDataset:
 
         self.episode_ranges: List[Tuple[int, int]] = self._compute_episode_ranges(self.dones)  # inclusive [s, e]
         chosen = self._choose_episode_ranges(self.episode_ranges, self.num_expert, seed=self.subset_seed)
+        episode_ids = {span: i for i, span in enumerate(self.episode_ranges)}
+        self.selected_episode_ids = [episode_ids[span] for span in chosen]
         self._shrink_to_selected(chosen)
 
         print(f"[Dataset] Traj file: {self.traj_path}")
@@ -386,7 +389,11 @@ class OfflineDataset:
             if block_num % 50 == 0:
                 print(f"[PushT] Download progress: {pct:.1f}%")
 
-        urllib.request.urlretrieve(url, dst_path, reporthook=_reporthook)
+        partial = dst_path + ".part"
+        urllib.request.urlretrieve(url, partial, reporthook=_reporthook)
+        if not zipfile.is_zipfile(partial):
+            raise ValueError("Push-T download is incomplete or is not a ZIP archive")
+        os.replace(partial, dst_path)
         print("[PushT] Download done.")
 
     def _find_zarr_dir(self, base_dir: str) -> Optional[str]:
@@ -423,14 +430,13 @@ class OfflineDataset:
         proj = _project_root()
         zip_path = os.path.join(proj, "pusht.zip")
 
-        self._download_if_needed(PUSHT_ZIP_URL, zip_path)
-
         data_dir = os.path.join(proj, "data")
         os.makedirs(data_dir, exist_ok=True)
 
         # Avoid re-extract every time: check for existing zarr first
         zarr_dir = self._find_zarr_dir(data_dir)
         if zarr_dir is None:
+            self._download_if_needed(PUSHT_ZIP_URL, zip_path)
             print(f"[PushT] Extracting {zip_path} -> {data_dir}")
             with zipfile.ZipFile(zip_path, "r") as zf:
                 zf.extractall(data_dir)
@@ -647,7 +653,7 @@ class OfflineDataset:
                 r = rews_seq[t]
                 term = bool(terms_seq[t]) if terms_seq is not None else False
                 trunc = bool(trunc_seq[t]) if trunc_seq is not None else False
-                done = term or trunc
+                done = term or trunc or t == n_steps - 1
 
                 s_flat, s_leaf, key_order = self._flatten_obs_to_vec(
                     s_raw, key_order=key_order, sep=FLAT_KEY_SEP

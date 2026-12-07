@@ -18,9 +18,7 @@ def _maybe_flatten_time(x: torch.Tensor) -> torch.Tensor:
         B = x.size(0)
         rest = x.shape[1:]
         if len(rest) >= 2:
-            To = rest[0]
-            feat = int(torch.tensor(rest[1:]).prod().item())
-            return x.reshape(B, To * feat)
+            return x.reshape(B, -1)
     return x
 
 

@@ -2,8 +2,8 @@ from typing import Dict, Union, List, Optional, Tuple, Any, Mapping, Set
 import random
 import numpy as np
 import torch
+from utils.gym_compat import gym
 import gym_pusht
-import gymnasium as gym
 from gymnasium import spaces
 
 FLAT_KEY_SEP = "__"
